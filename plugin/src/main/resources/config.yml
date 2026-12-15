@@ -3,6 +3,8 @@ radio-maximo: 48
 volumen: 75
 solo-propietario: false
 max-parlantes: 4
+# Descarga en segundo plano solo las herramientas que falten.
+instalacion-automatica: true
 yt-dlp: yt-dlp
 ffmpeg: ffmpeg
 deno: deno

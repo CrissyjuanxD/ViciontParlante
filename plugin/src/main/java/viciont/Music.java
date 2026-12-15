@@ -34,29 +34,36 @@ final class Music {
     return new ProcessBuilder(cmd);
   }
 
-  List<String> diagnostics() {
+  record Diagnostic(String tool, String error) {
+    String message() {
+      return tool + " " + (error == null ? "§aOK" : "§c" + error);
+    }
+  }
+
+  List<Diagnostic> diagnostics() {
     return List.of(
         check("yt-dlp", yt, "--version"),
         check("FFmpeg", ff, "-version"),
         check("Deno", deno, "--version"));
   }
 
-  private static String check(String name, String path, String arg) {
+  private static Diagnostic check(String name, String path, String arg) {
     Process process = null;
-    String prefix = name + " (" + path + ") ";
+    String prefix = name + " (" + path + ")";
     try {
       process =
           new ProcessBuilder(path, arg)
               .redirectOutput(ProcessBuilder.Redirect.DISCARD)
               .redirectError(ProcessBuilder.Redirect.DISCARD)
               .start();
-      if (!process.waitFor(10, TimeUnit.SECONDS)) return prefix + "§cTiempo agotado";
-      return prefix + (process.exitValue() == 0 ? "§aOK" : "§cError " + process.exitValue());
-    } catch (IOException e) {
-      return prefix + "§c" + e.getMessage();
+      if (!process.waitFor(10, TimeUnit.SECONDS)) return new Diagnostic(prefix, "Tiempo agotado");
+      return new Diagnostic(
+          prefix, process.exitValue() == 0 ? null : "Error " + process.exitValue());
+    } catch (IOException | SecurityException e) {
+      return new Diagnostic(prefix, e.toString());
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      return prefix + "§cInterrumpido";
+      return new Diagnostic(prefix, "Interrumpido");
     } finally {
       if (process != null && process.isAlive()) process.destroyForcibly();
     }

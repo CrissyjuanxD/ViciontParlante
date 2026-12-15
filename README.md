@@ -8,42 +8,23 @@ La portada ocupa el lugar del altavoz cuando está disponible. El ecualizador re
 
 ## Instalación
 
-1. Usa Java 21, Paper 1.21.11 y OneBlockPlugin en el servidor. Con el servidor apagado, coloca el JAR **Paper** en `plugins/`. Retira el JAR anterior si estás actualizando. Conserva la carpeta de configuración.
-2. Cada jugador que quiera escuchar instala Fabric Loader 0.19.3 o posterior, Fabric API para 1.21.11 y el JAR **Fabric** en `mods/`. El mod incluye la interfaz y funciona sin ViciontGuis.
-3. Inicia Paper y ejecuta `parlanteestado` desde la consola del panel o `/parlanteestado` como operador. Verás el sistema y la arquitectura del servidor, además del estado de yt-dlp, FFmpeg y Deno. Solo el servidor necesita estos tres programas. Si los tres muestran **OK**, ya puedes usar el parlante.
+1. Con el servidor apagado, pon **ViciontParlante-Paper-1.2.0.jar** en `plugins/` junto a OneBlockPlugin. Usa Paper 1.21.11 con Java 21. Retira el JAR anterior y conserva la configuración.
+2. Inicia el servidor. El plugin prepara el audio en segundo plano. Cuando aparezca **Audio listo** en la consola, ya puedes cargar una canción.
+3. Cada jugador que quiera escuchar necesita Fabric Loader 0.19.3 o posterior, Fabric API para Minecraft 1.21.11 y **ViciontParlante-Fabric-1.1.0.jar** en `mods/`. Si ya tienes este mod, solo actualiza el plugin del servidor. La interfaz sigue incluida en el mod.
 
 ## HolyHosting
 
-La consola de Minecraft acepta comandos de Paper. Para instalar programas con un plan de hosting compartido, consulta si tu plan permite ejecutar archivos externos y usa el gestor de archivos o SFTP. Si el proveedor ya los incluye, puedes usar los nombres del sistema o las rutas que te indique soporte.
+En **Linux x86_64 o ARM64 con glibc** y **Windows x64**, el plugin instala automáticamente las herramientas que falten. Esto también se activa al actualizar desde una configuración anterior. No necesitas subir los programas por SFTP ni asignar permisos a las descargas del plugin.
 
-Si el comando muestra **Linux amd64** o **Linux x86_64** con glibc, descarga en tu computadora las herramientas que falten. Si ves otra arquitectura o usas Alpine con musl, pide a soporte las versiones compatibles.
+- La primera descarga completa en Linux x86_64 ronda los 114 MB. Reserva unos 500 MB de disco libre para la instalación. Puedes ver el progreso con `parlanteestado` desde la consola o `/parlanteestado` como operador.
+- Se respetan las rutas personalizadas de `config.yml`, los archivos de `plugins/ViciontParlante/bin/` y las herramientas disponibles en el PATH de Paper. Solo se descargan las que falten. Para usar exclusivamente tus propias instalaciones, pon `instalacion-automatica: false`.
+- Las descargas proceden de [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12), [ffmpeg-static](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1) y [Deno](https://github.com/denoland/deno/releases/tag/v2.9.9). El JAR contiene las URLs, tamaños y sumas SHA-256 en `tools.json`. Se verifican los archivos antes de extraerlos y dar permiso de ejecución al usuario del servidor.
+- Si se interrumpe una descarga, reinicia el servidor para reintentar. El plugin conserva las herramientas ya instaladas. Para usar otra versión puedes configurar su ruta absoluta en la clave `yt-dlp`, `ffmpeg` o `deno` y reiniciar.
+- **OK** en cada herramienta indica que Paper pudo ejecutarla. El hosting debe permitir las descargas desde GitHub, la ejecución de programas externos y el acceso HTTPS a YouTube y Spotify. Algunos servicios pueden limitar la reproducción según la IP.
 
-| Herramienta para Linux x86_64 | Archivo que debes subir |
-| --- | --- |
-| [yt-dlp autónomo](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux) | Renombra `yt-dlp_linux` a `yt-dlp`. Esta distribución incluye los componentes de JavaScript de yt-dlp. |
-| [FFmpeg compilado por BtbN](https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz) | Descomprime el archivo `.tar.xz` y extrae `bin/ffmpeg`. |
-| [Deno](https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip) | Descomprime el ZIP y extrae `deno`. |
+Si la consola indica `Permission denied` o bloquea la descarga, puedes enviar a soporte el resultado de `parlanteestado` junto con este mensaje.
 
-1. Apaga el servidor. Crea la carpeta `bin` dentro de `plugins/ViciontParlante/` y sube los archivos extraídos. Debe quedar así.
-
-```text
-plugins/
-├── ViciontParlante-Paper-1.1.0.jar
-└── ViciontParlante/
-    ├── config.yml
-    └── bin/
-        ├── yt-dlp
-        ├── ffmpeg
-        └── deno
-```
-
-2. Asigna permiso de ejecución a los tres archivos. Por ejemplo, en FileZilla por SFTP, selecciona los tres, haz clic derecho, abre **Permisos de archivo** y escribe **755**. Si tu plan lo impide, consulta a soporte.
-3. Deja los nombres predeterminados en `config.yml`. El plugin busca primero en `bin/` y después en el PATH de Paper. Si vienes de 1.0.0, la ausencia de la clave `deno` usa el valor por defecto. Si soporte te da una ruta absoluta, puedes indicarla en la clave correspondiente.
-4. Inicia el servidor y ejecuta `parlanteestado` otra vez. **OK** indica que cada programa respondió a su comando de versión. La reproducción también necesita acceso saliente HTTPS y que los servicios acepten la IP del servidor. Los proveedores pueden restringir vídeos o pedir inicio de sesión.
-
-Si aparece `Permission denied` incluso con permisos 755, o el panel bloquea la instalación, envía este texto a soporte junto con el resultado del comando.
-
-> Uso Paper 1.21.11 con Java 21. ¿Mi plan permite que un plugin lance yt-dlp, ffmpeg y deno con ProcessBuilder desde plugins/ViciontParlante/bin/ y acceda por HTTPS a YouTube y Spotify? Si la carpeta bloquea la ejecución, ¿podrían instalar estas herramientas en el contenedor y darme sus rutas absolutas?
+> Uso Paper 1.21.11 con Java 21. ¿Mi plan permite descargar desde GitHub Releases y ejecutar yt-dlp, ffmpeg y deno con ProcessBuilder desde plugins/ViciontParlante/bin/? Si el contenedor lo restringe, ¿pueden instalar las tres herramientas y darme sus rutas absolutas?
 
 ## En el juego
 

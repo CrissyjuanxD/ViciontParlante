@@ -1,7 +1,7 @@
 package viciont;
 
 import com.google.gson.*;
-import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
@@ -20,26 +20,52 @@ public final class Parlante extends JavaPlugin implements Listener {
   private final Map<UUID, View> views = new HashMap<>();
   private final Set<UUID> clients = new HashSet<>();
   private final ExecutorService workers = Executors.newFixedThreadPool(5);
-  private Music music;
+  private volatile Music music;
+  private volatile String installation = "Preparando audio";
   private int maxRadius, limit;
   private long tick;
   private boolean ownerOnly;
 
   private boolean checking;
 
-  private String executable(String name) {
-    String value = getConfig().getString(name, name).strip();
-    if (value.isEmpty() || value.equals(name)) {
-      File local = new File(getDataFolder(), "bin/" + name);
-      return local.isFile() ? local.getAbsolutePath() : name;
-    }
-    File file = new File(value);
-    return file.getParent() == null ? value : file.getAbsolutePath();
+  private void prepareTools() {
+    var installer =
+        new ToolInstaller(getDataFolder().toPath(), getLogger(), message -> installation = message);
+    Map<String, String> settings = new HashMap<>();
+    for (String key : List.of("yt-dlp", "ffmpeg", "deno"))
+      settings.put(key, getConfig().getString(key, key));
+    boolean automatic = getConfig().getBoolean("instalacion-automatica", true);
+    workers.execute(
+        () -> {
+          try {
+            Music prepared = installer.prepare(settings, automatic);
+            installation = "Comprobando audio";
+            boolean ready = true;
+            for (var check : prepared.diagnostics()) {
+              if (Thread.currentThread().isInterrupted()) return;
+              if (check.error() != null) {
+                ready = false;
+                getLogger().warning(check.tool() + " - " + check.error());
+              }
+            }
+            if (ready) getLogger().info("Audio listo. yt-dlp, FFmpeg y Deno disponibles.");
+            else
+              getLogger()
+                  .warning(
+                      "Revisa /parlanteestado. Si aparece Permission denied, consulta si el"
+                          + " alojamiento permite ejecutar programas externos.");
+            music = prepared;
+          } catch (IOException | RuntimeException error) {
+            if (Thread.currentThread().isInterrupted()) return;
+            installation = "Error de instalación";
+            getLogger().log(java.util.logging.Level.SEVERE, "No se pudo preparar el audio", error);
+          }
+        });
   }
 
   public void onEnable() {
     saveDefaultConfig();
-    music = new Music(executable("yt-dlp"), executable("ffmpeg"), executable("deno"));
+    prepareTools();
     getCommand("parlanteestado")
         .setExecutor(
             (sender, command, label, args) -> {
@@ -48,6 +74,11 @@ public final class Parlante extends JavaPlugin implements Listener {
                       + System.getProperty("os.name")
                       + " "
                       + System.getProperty("os.arch"));
+              if (music == null) {
+                sender.sendMessage(
+                    "§e" + installation + ". Consulta la consola para más detalles.");
+                return true;
+              }
               if (checking) {
                 sender.sendMessage("§eYa hay una comprobación en curso.");
                 return true;
@@ -66,7 +97,8 @@ public final class Parlante extends JavaPlugin implements Listener {
                                     sender.sendMessage(
                                         "§cNo se pudieron comprobar las herramientas. "
                                             + error.getMessage());
-                                  else results.forEach(sender::sendMessage);
+                                  else
+                                    results.forEach(result -> sender.sendMessage(result.message()));
                                 });
                       });
               return true;
@@ -232,6 +264,10 @@ public final class Parlante extends JavaPlugin implements Listener {
   }
 
   private boolean canStart(Speaker s, Player p) {
+    if (music == null) {
+      p.sendMessage("§dViciontParlante §7" + installation);
+      return false;
+    }
     if (tick < s.nextAction) return false;
     if (!s.busy() && speakers.values().stream().filter(Speaker::busy).count() >= limit) {
       p.sendMessage("§cHay demasiados parlantes activos.");
@@ -470,7 +506,7 @@ public final class Parlante extends JavaPlugin implements Listener {
   private void send(Player p, View v, boolean open) {
     Speaker s = v.s;
     JsonObject o = new JsonObject();
-    o.addProperty("status", s.paused ? "En pausa" : s.status);
+    o.addProperty("status", music == null ? installation : s.paused ? "En pausa" : s.status);
     o.addProperty("edit", controls(p, s));
     o.addProperty("volume", s.volume);
     o.addProperty("radius", s.radius);
