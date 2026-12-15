@@ -15,10 +15,10 @@ import net.minecraft.util.Identifier;
 
 final class PlayerScreen extends Screen {
   private static final Identifier COVER = Identifier.of("viciontparlante", "portada");
-  private static final int CYAN = 0xff6fe6e0,
-      AMBER = 0xffffbc55,
+  private static final int LILAC = 0xffc39aff,
+      PINK = 0xffffabcd,
       WHITE = 0xfff4efff,
-      GRAY = 0xffbac3ce;
+      GRAY = 0xffcac1d6;
 
   private record Hit(int x, int y, int w, int h, IntConsumer action) {
     boolean contains(int a, int b) {
@@ -175,8 +175,8 @@ final class PlayerScreen extends Screen {
     int size = play ? 31 : 25;
     int a = center - size / 2, b = 151 - size / 2;
     boolean hot = area(a, b, size, size, on("edit"), i -> ParlanteClient.send(command));
-    sprite(c, hot ? "luz" : play ? "ambar" : "tecla", a, b, size, size);
-    int color = hot ? CYAN : play ? AMBER : WHITE;
+    sprite(c, hot ? "luz" : play ? "rosa" : "tecla", a, b, size, size);
+    int color = hot ? LILAC : play ? PINK : WHITE;
     switch (command) {
       case "prev", "next" -> {
         int sign = command.equals("prev") ? -1 : 1;
@@ -234,12 +234,12 @@ final class PlayerScreen extends Screen {
         unavailable ? "Sin salida de audio" : str("status"),
         82,
         78,
-        unavailable ? 0xffff8686 : CYAN,
+        unavailable ? 0xffff8686 : LILAC,
         117);
     for (int i = 0; i < 16; i++) {
       int bars = on("playing") ? Math.round(4 * ParlanteClient.band(i)) : 0;
       for (int j = 0; j < 4; j++)
-        rect(c, 82 + 7 * i, 99 - 3 * j, 5, 2, j >= bars ? 0xff262c33 : j == 3 ? AMBER : CYAN);
+        rect(c, 82 + 7 * i, 99 - 3 * j, 5, 2, j >= bars ? 0xff262c33 : j == 3 ? PINK : LILAC);
     }
     int pos = num("time"), duration = num("duration");
     label(c, time(pos) + " / " + time(duration), 82, 105, GRAY, 117);
@@ -253,13 +253,13 @@ final class PlayerScreen extends Screen {
             i -> ParlanteClient.send("seek " + Math.round(i / 180f * duration)));
     int width = duration > 0 ? Math.clamp(Math.round(180f * pos / duration), 0, 180) : 0;
     rect(c, 17, 119, 181, 3, 0xff363e46);
-    if (width > 0) rect(c, 17, 119, width, 3, AMBER);
-    rect(c, 16 + width, 117, 3, 7, hot ? CYAN : WHITE);
+    if (width > 0) rect(c, 17, 119, width, 3, PINK);
+    rect(c, 16 + width, 117, 3, 7, hot ? LILAC : WHITE);
   }
 
   private void queue(DrawContext c) {
     int page = num("page"), pages = Math.max(1, (num("size") + 4) / 5);
-    label(c, "Cola", 218, 55, AMBER, 44);
+    label(c, "Cola", 218, 55, PINK, 44);
     String count = "" + num("size");
     label(c, count, 298 - textRenderer.getWidth(count), 55, GRAY, 30);
     rect(c, 217, 65, 82, 1, 0xff353b45);
@@ -270,14 +270,14 @@ final class PlayerScreen extends Screen {
         int index = page * 5 + i, b = 68 + i * 21;
         boolean active = index == num("index");
         boolean hot = area(215, b, 86, 21, on("edit"), k -> ParlanteClient.send("pick " + index));
-        if (hot || active) rect(c, 215, b, 86, 20, hot ? 0xff374451 : 0xff193439);
-        rect(c, 217, b + 3, 2, 14, active ? CYAN : 0xff394049);
+        if (hot || active) rect(c, 215, b, 86, 20, hot ? 0xff4c395d : 0xff382944);
+        rect(c, 217, b + 3, 2, 14, active ? LILAC : 0xff394049);
         String title = titles.get(i).getAsString();
         String line = textRenderer.trimToWidth(title, 76);
         if (line.length() < title.length() && line.lastIndexOf(' ') > 4)
           line = line.substring(0, line.lastIndexOf(' '));
         String rest = title.substring(line.length()).strip();
-        int color = active ? CYAN : hot ? WHITE : GRAY;
+        int color = active ? LILAC : hot ? WHITE : GRAY;
         label(c, line, 223, b + (rest.isEmpty() ? 6 : 1), color, 76);
         if (!rest.isEmpty()) label(c, rest, 223, b + 11, color, 76);
       }
@@ -288,7 +288,7 @@ final class PlayerScreen extends Screen {
       boolean enabled = page + sign >= 0 && page + sign < pages;
       boolean hot =
           area(a - 9, 176, 19, 16, enabled, i -> ParlanteClient.send("page " + (page + sign)));
-      arrow(c, a - 2 * sign, 184, sign, !enabled ? 0xff444951 : hot ? CYAN : WHITE);
+      arrow(c, a - 2 * sign, 184, sign, !enabled ? 0xff444951 : hot ? LILAC : WHITE);
     }
     String pagesText = (page + 1) + " / " + pages;
     label(c, pagesText, 258 - textRenderer.getWidth(pagesText) / 2, 180, GRAY, 48);
@@ -296,7 +296,7 @@ final class PlayerScreen extends Screen {
     rect(c, 216, 196, 84, 17, hot ? 0xff434956 : 0xff2a2f37);
     label(c, "Aleatorio", 219, 201, WHITE, 55);
     rect(c, 276, 200, 20, 9, 0xff101318);
-    rect(c, on("shuffle") ? 286 : 277, 201, 9, 7, on("shuffle") ? CYAN : GRAY);
+    rect(c, on("shuffle") ? 286 : 277, 201, 9, 7, on("shuffle") ? LILAC : GRAY);
   }
 
   @Override
@@ -312,9 +312,9 @@ final class PlayerScreen extends Screen {
       rect(c, 293 + i, 15 - i, 2, 1, color);
     }
     boolean loadHot = area(251, 23, 52, 21, on("edit"), i -> load());
-    rect(c, 253, 25, 48, 16, loadHot ? 0xff326061 : 0xff243f43);
-    rect(c, 254, 25, 46, 1, loadHot ? WHITE : CYAN);
-    label(c, on("edit") ? "Cargar" : "Oyente", 259, 30, CYAN, 41);
+    rect(c, 253, 25, 48, 16, loadHot ? 0xff593d73 : 0xff39294f);
+    rect(c, 254, 25, 46, 1, loadHot ? WHITE : LILAC);
+    label(c, on("edit") ? "Cargar" : "Oyente", 259, 30, LILAC, 41);
     display(c);
     key(c, 35, "prev");
     key(c, 63, "seek " + Math.max(0, num("time") - 10));
@@ -322,8 +322,8 @@ final class PlayerScreen extends Screen {
     key(c, 127, "seek " + (num("time") + 10));
     key(c, 155, "next");
     key(c, 182, "stop");
-    meter(c, "Volumen", 183, "volume", 0, 100, CYAN, "%");
-    meter(c, "Radio", 201, "radius", 3, num("max"), AMBER, " m");
+    meter(c, "Volumen", 183, "volume", 0, 100, LILAC, "%");
+    meter(c, "Radio", 201, "radius", 3, num("max"), PINK, " m");
     queue(c);
     super.render(c, mouseX, mouseY, delta);
   }

@@ -8,7 +8,7 @@ import javax.imageio.ImageIO;
  * tools/Deck.java.
  */
 class Deck {
-  static final int BLACK = 0x090b0e, BODY = 0x303135, CYAN = 0x6fe6e0, AMBER = 0xffbc55;
+  static final int BLACK = 0x090b0e, BODY = 0x303135, LILAC = 0xc39aff, PINK = 0xffabcd;
   static BufferedImage img;
   static Graphics2D g;
 
@@ -40,7 +40,7 @@ class Deck {
   static void well(int x, int y, int w, int h) {
     clip(x, y + 1, w, h, 2, 0x63646a);
     clip(x, y, w, h, 2, BLACK);
-    clip(x + 2, y + 2, w - 4, h - 4, 1, 0x15191f);
+    clip(x + 2, y + 2, w - 4, h - 4, 1, 0x19171f);
   }
 
   static void disc(int x, int y, int r, int c) {
@@ -118,10 +118,10 @@ class Deck {
         }
     for (int i = 0; i < 7; i++) {
       int h = new int[] {4, 8, 12, 6, 10, 6, 4}[i];
-      box(85 + i * 3, 13 - h / 2, 2, h, i < 4 ? AMBER : CYAN);
+      box(85 + i * 3, 13 - h / 2, 2, h, i < 4 ? PINK : LILAC);
     }
-    logo("VICIONT", 110, 0xd6dae1);
-    logo("ParlaNTe", 170, AMBER);
+    logo("VICIONT", 110, LILAC);
+    logo("ParlaNTe", 170, PINK);
     well(12, 23, 236, 21);
     well(251, 23, 52, 21);
     well(11, 49, 193, 80);
@@ -145,8 +145,8 @@ class Deck {
     }
     for (int y : new int[] {61, 207}) for (int x : new int[] {208, 307}) box(x, y, 1, 5, 0x797b84);
     save("carcasa");
-    for (String name : new String[] {"tecla", "ambar", "luz"}) {
-      int c = name.equals("ambar") ? AMBER : name.equals("luz") ? CYAN : 0x7b808c;
+    for (String name : new String[] {"tecla", "rosa", "luz"}) {
+      int c = name.equals("rosa") ? PINK : name.equals("luz") ? LILAC : 0x7b808c;
       begin(31, 31);
       disc(15, 15, 15, BLACK);
       disc(15, 15, 14, c);
