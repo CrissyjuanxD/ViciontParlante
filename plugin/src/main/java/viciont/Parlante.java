@@ -27,6 +27,12 @@ public final class Parlante extends JavaPlugin implements Listener {
   private boolean ownerOnly;
 
   private boolean checking;
+  private String lastPlaybackError;
+
+  private void report(PlaybackError error) {
+    lastPlaybackError = error.status + " — " + error.getMessage();
+    getLogger().warning("[Audio] " + lastPlaybackError);
+  }
 
   private void prepareTools() {
     var installer =
@@ -79,6 +85,9 @@ public final class Parlante extends JavaPlugin implements Listener {
                     "§e" + installation + ". Consulta la consola para más detalles.");
                 return true;
               }
+              if (lastPlaybackError != null)
+                sender.sendMessage(
+                    "§eÚltimo fallo de audio desde el arranque: " + lastPlaybackError);
               if (checking) {
                 sender.sendMessage("§eYa hay una comprobación en curso.");
                 return true;
@@ -330,17 +339,31 @@ public final class Parlante extends JavaPlugin implements Listener {
                             Parlante.this,
                             () -> {
                               if (version != token) return;
-                              boolean missing =
-                                  ex instanceof java.io.IOException
-                                      && ex.getMessage() != null
-                                      && ex.getMessage().startsWith("Cannot run program");
-                              getLogger()
-                                  .warning(
-                                      missing
-                                          ? ex.getMessage()
-                                          : error + " (" + ex.getClass().getSimpleName() + ")");
-                              halt();
-                              status = missing ? "Revisa yt-dlp y FFmpeg" : error;
+                              PlaybackError issue;
+                              if (ex instanceof PlaybackError detail) issue = detail;
+                              else if (ex instanceof IOException
+                                  && ex.getMessage() != null
+                                  && ex.getMessage().startsWith("Cannot run program"))
+                                issue =
+                                    new PlaybackError(
+                                        "Revisa /parlanteestado", ex.getMessage(), false);
+                              else if (ex instanceof java.net.http.HttpTimeoutException)
+                                issue = new PlaybackError("Tiempo agotado", error, false);
+                              else if (ex instanceof IllegalArgumentException && loading)
+                                issue =
+                                    new PlaybackError(
+                                        "Enlace no válido", "Enlace no admitido", false);
+                              else
+                                issue =
+                                    new PlaybackError(
+                                        error,
+                                        error + " (" + ex.getClass().getSimpleName() + ")",
+                                        false);
+                              if (loading) {
+                                halt();
+                                report(issue);
+                                status = issue.status;
+                              } else playbackFailed(issue);
                             });
                 }
               });
@@ -367,7 +390,7 @@ public final class Parlante extends JavaPlugin implements Listener {
             list.addAll(tracks);
             play(shuffle ? ThreadLocalRandom.current().nextInt(list.size()) : 0, 0);
           },
-          "No se pudo leer el enlace público");
+          "Error al leer enlace");
     }
 
     void play(int i, int offset) {
@@ -382,11 +405,7 @@ public final class Parlante extends JavaPlugin implements Listener {
       var source = music.new Stream();
       stream = source;
       async(
-          () -> {
-            var song = music.resolve(track);
-            source.start(song, offset);
-            return song;
-          },
+          () -> source.start(track, offset),
           song -> {
             list.set(i, song);
             int token = version;
@@ -433,6 +452,17 @@ public final class Parlante extends JavaPlugin implements Listener {
       play(next, 0);
     }
 
+    void playbackFailed(PlaybackError error) {
+      report(error);
+      if (error.retryTrack
+          && ++failures < Math.min(3, list.size())
+          && (shuffle || index + 1 < list.size())) next(true);
+      else {
+        halt();
+        status = error.status;
+      }
+    }
+
     byte[] sample() {
       if (stream == null || paused) return null;
       byte[] pcm = stream.frames.poll();
@@ -444,17 +474,11 @@ public final class Parlante extends JavaPlugin implements Listener {
         return pcm;
       }
       if (stream.ended) {
-        if (stream.failed || frame == 0) {
-          if (++failures < Math.min(3, list.size()) && (shuffle || index + 1 < list.size()))
-            next(true);
-          else {
-            halt();
-            status = "Audio no disponible";
-          }
-        } else next(true);
+        if (!stream.frames.isEmpty()) return null;
+        if (stream.failure != null) playbackFailed(stream.failure);
+        else next(true);
       } else if (++stalls > 1200) {
-        halt();
-        status = "Tiempo agotado";
+        playbackFailed(new PlaybackError("Tiempo agotado", "60 segundos sin recibir audio", false));
       }
       return null;
     }

@@ -8,7 +8,7 @@ La portada ocupa el lugar del altavoz cuando está disponible. El ecualizador re
 
 ## Instalación
 
-1. Con el servidor apagado, pon **ViciontParlante-Paper-1.2.0.jar** en `plugins/` junto a OneBlockPlugin. Usa Paper 1.21.11 con Java 21. Retira el JAR anterior y conserva la configuración.
+1. Con el servidor apagado, pon **ViciontParlante-Paper-1.2.1.jar** en `plugins/` junto a OneBlockPlugin. Usa Paper 1.21.11 con Java 21. Retira el JAR anterior y conserva la configuración.
 2. Inicia el servidor. El plugin prepara el audio en segundo plano. Cuando aparezca **Audio listo** en la consola, ya puedes cargar una canción.
 3. Cada jugador que quiera escuchar necesita Fabric Loader 0.19.3 o posterior, Fabric API para Minecraft 1.21.11 y **ViciontParlante-Fabric-1.1.0.jar** en `mods/`. Si ya tienes este mod, solo actualiza el plugin del servidor. La interfaz sigue incluida en el mod.
 
@@ -31,10 +31,16 @@ Si la consola indica `Permission denied` o bloquea la descarga, puedes enviar a 
 Coloca el Parlante de la tienda de muebles. Haz clic derecho, pega un enlace público HTTPS y pulsa **Cargar** o Intro. Mayús + clic derecho conserva la recogida del mueble.
 
 - YouTube y YouTube Music admiten enlaces de vídeos y listas. Si el enlace incluye `list=`, se carga la lista. Para una canción suelta usa el enlace sin ese parámetro.
-- Spotify admite enlaces públicos de `open.spotify.com/track/…` y `open.spotify.com/playlist/…`. Se leen los títulos y artistas del reproductor público y se busca cada canción en YouTube. El audio procede de YouTube y la versión puede variar. La portada usa la imagen disponible o la miniatura del vídeo.
+- Spotify admite enlaces públicos de `open.spotify.com/track/…` y `open.spotify.com/playlist/…`. Se leen los títulos y artistas del reproductor público y se busca cada canción en YouTube. El audio procede de YouTube y la versión puede variar. Para Spotify se comparan hasta tres resultados por duración. Si el primer vídeo está restringido o falla su formato antes de que comience la canción, se puede probar otro resultado. La portada usa la imagen disponible o la miniatura del vídeo.
 - La cola muestra cinco canciones por página y admite hasta 100 por enlace, según las que exponga el proveedor. Pulsa una canción para seleccionarla. Al terminar pasa a la siguiente. Aleatorio vuelve a mezclar al agotar la cola.
 - Pulsa la barra de tiempo o los botones de 10 segundos para saltar. El servidor vuelve a cargar el audio al saltar. Una pista larga puede tardar. Si el proveedor restringe una canción, pasa a la siguiente.
 - Pulsa las barras de volumen y radio para ajustar el parlante. Se oye hasta 15 bloques por defecto y pierde volumen al alejarte. La música sigue cuando cierras la pantalla. Cada jugador puede reducirla con los ajustes de música y volumen general de Minecraft.
+
+## Diagnóstico del audio
+
+Si un enlace falla, revisa la línea `[ViciontParlante] [Audio]` en la consola o ejecuta `/parlanteestado` como operador. El comando muestra el último fallo desde el arranque, aunque después hayas conseguido reproducir otra canción. El detalle distingue la búsqueda, la descarga desde YouTube y la conversión de FFmpeg.
+
+Si YouTube exige validar la sesión o devuelve HTTP 403 o 429, puede afectar también a los enlaces de Spotify porque la música se obtiene de YouTube. Los tres indicadores **OK** solo comprueban que los programas arrancan. El plugin no inicia sesión en YouTube.
 
 ## Servidor
 
