@@ -8,7 +8,7 @@ La portada ocupa el lugar del altavoz cuando está disponible. El ecualizador re
 
 ## Instalación
 
-1. Con el servidor apagado, pon **ViciontParlante-Paper-1.2.1.jar** en `plugins/` junto a OneBlockPlugin. Usa Paper 1.21.11 con Java 21. Retira el JAR anterior y conserva la configuración.
+1. Con el servidor apagado, pon **ViciontParlante-Paper-1.2.2.jar** en `plugins/` junto a OneBlockPlugin. Usa Paper 1.21.11 con Java 21. Retira el JAR anterior y conserva la configuración.
 2. Inicia el servidor. El plugin prepara el audio en segundo plano. Cuando aparezca **Audio listo** en la consola, ya puedes cargar una canción.
 3. Cada jugador que quiera escuchar necesita Fabric Loader 0.19.3 o posterior, Fabric API para Minecraft 1.21.11 y **ViciontParlante-Fabric-1.1.0.jar** en `mods/`. Si ya tienes este mod, solo actualiza el plugin del servidor. La interfaz sigue incluida en el mod.
 
@@ -40,13 +40,28 @@ Coloca el Parlante de la tienda de muebles. Haz clic derecho, pega un enlace pú
 
 Si un enlace falla, revisa la línea `[ViciontParlante] [Audio]` en la consola o ejecuta `/parlanteestado` como operador. El comando muestra el último fallo desde el arranque, aunque después hayas conseguido reproducir otra canción. El detalle distingue la búsqueda, la descarga desde YouTube y la conversión de FFmpeg.
 
-Si YouTube exige validar la sesión o devuelve HTTP 403 o 429, puede afectar también a los enlaces de Spotify porque la música se obtiene de YouTube. Los tres indicadores **OK** solo comprueban que los programas arrancan. El plugin no inicia sesión en YouTube.
+Si YouTube exige validar la sesión o devuelve HTTP 403 o 429, puede afectar también a los enlaces de Spotify porque la música se obtiene de YouTube. Los tres indicadores **OK** solo comprueban que los programas arrancan. El plugin funciona sin sesión de forma predeterminada.
+
+## Sesión opcional de YouTube
+
+El aviso **Sign in to confirm you’re not a bot** significa que YouTube exige validar la solicitud. Puede ocurrir aunque el enlace sea público. Los enlaces de Spotify pueden fallar por el mismo motivo porque el audio también viene de YouTube.
+
+La opción está desactivada por defecto. **Un archivo de cookies puede dar acceso a tu sesión.** Cualquier persona o plugin con acceso a los archivos del servidor, incluidas sus copias de seguridad, podría leerlo. Evita usar tu cuenta personal. Si no controlas quién accede a los archivos, deja la opción desactivada. Consulta la [documentación de yt-dlp para YouTube](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies) y los riesgos para la cuenta antes de decidir.
+
+1. Apaga Paper y sustituye el JAR del plugin por la versión 1.2.2. Conserva `bin/` y el mod Fabric 1.1.0.
+2. Si decides usar una sesión propia autorizada, coloca un archivo privado de cookies en formato Netscape **solo para youtube.com y sus subdominios** en `plugins/ViciontParlante/youtube-cookies.txt`. Restringe la lectura al usuario del servidor. No lo envíes por chat, no lo publiques en GitHub y no pegues su contenido en la consola o el YAML.
+3. En `plugins/ViciontParlante/config.yml` añade o cambia la línea `sesion-youtube: true`. Inicia Paper.
+4. Usa `/parlanteestado` como operador. El estado del archivo comprueba el formato local. Solo al reproducir una canción se sabe si YouTube acepta la sesión. Puede caducar o requerir validación adicional.
+
+Con la opción activa, controlar los parlantes exige el permiso `viciontparlante.youtube` (OP por defecto). Si activaste `solo-propietario`, ese requisito sigue vigente. La música y los datos de la cola son compartidos. Usa solo contenido público que puedas compartir. Los jugadores no reciben el archivo de sesión. El plugin entrega una copia temporal privada a cada proceso de yt-dlp y la elimina al terminar. La consola omite el detalle de los errores de reproducción en este modo.
+
+Para desactivar la sesión, apaga el servidor, pon `sesion-youtube: false`, retira el archivo y vuelve a iniciar Paper. Revoca la sesión en tu cuenta si sospechas que alguien pudo acceder al archivo.
 
 ## Servidor
 
 La cola es temporal. Se descarta al retirar el mueble, descargar su chunk, reiniciar el servidor o dejar el parlante parado o en pausa sin la pantalla abierta durante diez minutos. El servidor transmite una mezcla mono de 24 kHz por oyente, hasta unos 48 kB/s por jugador antes de compresión. Necesita acceso a internet y permiso para lanzar procesos. Los clientes solo reciben audio y datos del servidor.
 
-En config.yml, `radio`, `radio-maximo`, `volumen` y `max-parlantes` fijan los valores iniciales y límites. Por defecto cualquier jugador cercano puede controlar la música. Activa `solo-propietario` para reservar los controles al dueño y al permiso `viciontparlante.admin`. Usa música que puedas compartir. No se admiten cuentas privadas ni contenido que requiera iniciar sesión.
+En config.yml, `radio`, `radio-maximo`, `volumen` y `max-parlantes` fijan los valores iniciales y límites. Por defecto cualquier jugador cercano puede controlar la música. Activa `solo-propietario` para reservar los controles al dueño y al permiso `viciontparlante.admin`. Usa música que puedas compartir. Utiliza enlaces públicos.
 
 ## Compilación con JDK 21
 

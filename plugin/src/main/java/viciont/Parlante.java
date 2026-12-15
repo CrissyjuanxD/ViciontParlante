@@ -27,10 +27,13 @@ public final class Parlante extends JavaPlugin implements Listener {
   private boolean ownerOnly;
 
   private boolean checking;
+  private YouTubeSession session;
   private String lastPlaybackError;
 
   private void report(PlaybackError error) {
-    lastPlaybackError = error.status + " — " + error.getMessage();
+    // yt-dlp puede incluir datos sensibles en stderr al leer un archivo incorrecto.
+    lastPlaybackError =
+        session.enabled() ? error.status : error.status + " — " + error.getMessage();
     getLogger().warning("[Audio] " + lastPlaybackError);
   }
 
@@ -44,7 +47,7 @@ public final class Parlante extends JavaPlugin implements Listener {
     workers.execute(
         () -> {
           try {
-            Music prepared = installer.prepare(settings, automatic);
+            Music prepared = installer.prepare(settings, automatic, session);
             installation = "Comprobando audio";
             boolean ready = true;
             for (var check : prepared.diagnostics()) {
@@ -71,6 +74,9 @@ public final class Parlante extends JavaPlugin implements Listener {
 
   public void onEnable() {
     saveDefaultConfig();
+    session =
+        new YouTubeSession(
+            getDataFolder().toPath(), getConfig().getBoolean("sesion-youtube", false), getLogger());
     prepareTools();
     getCommand("parlanteestado")
         .setExecutor(
@@ -192,6 +198,7 @@ public final class Parlante extends JavaPlugin implements Listener {
   }
 
   private boolean controls(Player p, Speaker s) {
+    if (session.enabled() && !p.hasPermission("viciontparlante.youtube")) return false;
     return !ownerOnly
         || p.hasPermission("viciontparlante.admin")
         || p.getUniqueId().toString().equals(tag(s.display, "mueble_dueno"));

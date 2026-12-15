@@ -61,7 +61,8 @@ final class ToolInstaller {
   }
 
   // Non-default configuration and manually installed files always take precedence.
-  Music prepare(Map<String, String> settings, boolean automatic) throws IOException {
+  Music prepare(Map<String, String> settings, boolean automatic, YouTubeSession session)
+      throws IOException {
     JsonObject assets = automatic ? catalog() : null;
     Map<String, String> paths = new HashMap<>();
     for (String name : List.of("yt-dlp", "ffmpeg", "deno")) {
@@ -104,7 +105,7 @@ final class ToolInstaller {
                 + ". Se reintentará al reiniciar Paper.");
       }
     }
-    return new Music(paths.get("yt-dlp"), paths.get("ffmpeg"), paths.get("deno"));
+    return new Music(paths.get("yt-dlp"), paths.get("ffmpeg"), paths.get("deno"), session);
   }
 
   private void install(Asset asset, Path target) throws IOException {

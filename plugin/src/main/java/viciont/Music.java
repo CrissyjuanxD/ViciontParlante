@@ -17,12 +17,14 @@ final class Music {
   record Track(String title, String artist, int seconds, String video, String image) {}
 
   private final String yt, ff, deno;
+  private final YouTubeSession session;
   private static final String FIELDS = "%(.{id,title,artist,channel,uploader,duration})j";
   private static final int MAX = 100;
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(7)).build();
 
-  Music(String yt, String ff, String deno) {
+  Music(String yt, String ff, String deno, YouTubeSession session) {
+    this.session = session;
     this.yt = yt;
     this.ff = ff;
     this.deno = deno;
@@ -48,7 +50,8 @@ final class Music {
     return List.of(
         check("yt-dlp", yt, "--version"),
         check("FFmpeg", ff, "-version"),
-        check("Deno", deno, "--version"));
+        check("Deno", deno, "--version"),
+        session.diagnostic());
   }
 
   private static Diagnostic check(String name, String path, String arg) {
@@ -194,19 +197,21 @@ final class Music {
     boolean search = source.startsWith("ytsearch");
     String stage = search ? "Búsqueda de YouTube" : "Lista de YouTube";
     Process process =
-        downloader(
-                "--flat-playlist",
-                "--playlist-end",
-                "" + MAX,
-                "--socket-timeout",
-                "10",
-                "--retries",
-                "1",
-                "--print",
-                FIELDS,
-                "--",
-                source)
-            .start();
+        session
+            .start(
+                downloader(
+                    "--flat-playlist",
+                    "--playlist-end",
+                    "" + MAX,
+                    "--socket-timeout",
+                    "10",
+                    "--retries",
+                    "1",
+                    "--print",
+                    FIELDS,
+                    "--",
+                    source))
+            .getFirst();
     var errors = new PlaybackError.Errors(process);
     try {
       var output = new FutureTask<>(() -> process.getInputStream().readNBytes(12000000));
@@ -345,7 +350,7 @@ final class Music {
                 "-f",
                 "s16le",
                 "pipe:1");
-        processes = ProcessBuilder.startPipeline(List.of(source, audio));
+        processes = session.start(source, audio);
         if (closed) throw new InterruptedException();
         var ytErrors = new PlaybackError.Errors(processes.getFirst());
         var ffErrors = new PlaybackError.Errors(processes.getLast());

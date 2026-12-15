@@ -1,9 +1,12 @@
 name: ViciontParlante
-version: 1.2.1
+version: 1.2.2
 main: viciont.Parlante
 api-version: '1.21.11'
 depend: [OneBlockPlugin]
 permissions:
+  viciontparlante.youtube:
+    description: Permite controlar el parlante cuando se usa la sesión de YouTube del servidor
+    default: op
   viciontparlante.admin:
     default: op
 commands:
