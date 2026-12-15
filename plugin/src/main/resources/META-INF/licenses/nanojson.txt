@@ -1,0 +1,2 @@
+nanojson (https://github.com/mmastrac/nanojson) is dual-licensed under the MIT and Apache Public License.
+The bundled copy uses the Apache License in Apache-2.0.txt.

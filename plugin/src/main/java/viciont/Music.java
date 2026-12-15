@@ -1,79 +1,59 @@
 package viciont;
 
 import com.google.gson.*;
+import com.sedmelluq.discord.lavaplayer.format.Pcm16AudioDataFormat;
+import com.sedmelluq.discord.lavaplayer.player.*;
+import com.sedmelluq.discord.lavaplayer.player.event.AudioEventAdapter;
+import com.sedmelluq.discord.lavaplayer.tools.FriendlyException;
+import com.sedmelluq.discord.lavaplayer.track.*;
+import com.sedmelluq.discord.lavaplayer.track.playback.AudioFrame;
+import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import java.awt.image.BufferedImage;
 import java.io.*;
 import java.net.*;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.*;
 import java.time.Duration;
 import java.util.*;
-import java.util.concurrent.*;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.*;
 import javax.imageio.ImageIO;
 
-final class Music {
-  record Track(String title, String artist, int seconds, String video, String image) {}
+final class Music implements AutoCloseable {
+  // Una pista de Spotify todavía no resuelta no tiene prototipo de YouTube.
+  record Track(String title, String artist, int seconds, AudioTrack video, String image) {}
 
-  private final String yt, ff, deno;
-  private final YouTubeSession session;
-  private static final String FIELDS = "%(.{id,title,artist,channel,uploader,duration})j";
   private static final int MAX = 100;
+  private static final Pcm16AudioDataFormat PCM = new Pcm16AudioDataFormat(1, 24000, 1200, false);
+  private final DefaultAudioPlayerManager manager = new DefaultAudioPlayerManager();
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(7)).build();
 
-  Music(String yt, String ff, String deno, YouTubeSession session) {
-    this.session = session;
-    this.yt = yt;
-    this.ff = ff;
-    this.deno = deno;
+  Music() {
+    // El mod espera 50 ms de PCM mono en little endian en cada tick de Paper.
+    manager.getConfiguration().setOutputFormat(PCM);
+    manager.setUseSeekGhosting(false);
+    manager.setFrameBufferDuration(2000);
+    manager.setPlayerCleanupThreshold(TimeUnit.MINUTES.toMillis(12));
+    var youtube = new YoutubeAudioSourceManager();
+    youtube.setPlaylistPageCount(1);
+    youtube
+        .getHttpInterfaceManager()
+        .configureRequests(
+            config ->
+                org.apache.http.client.config.RequestConfig.copy(config)
+                    .setConnectTimeout(7000)
+                    .setConnectionRequestTimeout(7000)
+                    .setSocketTimeout(12000)
+                    .build());
+    // Solo YouTube. Nunca registrar fuentes de archivos locales ni URLs arbitrarias.
+    manager.registerSourceManager(youtube);
   }
 
-  private ProcessBuilder downloader(String... args) {
-    String runtime = deno.equals("deno") ? "deno" : "deno:" + deno;
-    List<String> cmd =
-        new ArrayList<>(
-            List.of(yt, "--ignore-config", "--encoding", "utf-8", "--js-runtimes", runtime));
-    if (new File(ff).isAbsolute()) cmd.addAll(List.of("--ffmpeg-location", ff));
-    cmd.addAll(List.of(args));
-    return new ProcessBuilder(cmd);
-  }
-
-  record Diagnostic(String tool, String error) {
-    String message() {
-      return tool + " " + (error == null ? "§aOK" : "§c" + error);
-    }
-  }
-
-  List<Diagnostic> diagnostics() {
-    return List.of(
-        check("yt-dlp", yt, "--version"),
-        check("FFmpeg", ff, "-version"),
-        check("Deno", deno, "--version"),
-        session.diagnostic());
-  }
-
-  private static Diagnostic check(String name, String path, String arg) {
-    Process process = null;
-    String prefix = name + " (" + path + ")";
-    try {
-      process =
-          new ProcessBuilder(path, arg)
-              .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-              .redirectError(ProcessBuilder.Redirect.DISCARD)
-              .start();
-      if (!process.waitFor(10, TimeUnit.SECONDS)) return new Diagnostic(prefix, "Tiempo agotado");
-      return new Diagnostic(
-          prefix, process.exitValue() == 0 ? null : "Error " + process.exitValue());
-    } catch (IOException | SecurityException e) {
-      return new Diagnostic(prefix, e.toString());
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-      return new Diagnostic(prefix, "Interrumpido");
-    } finally {
-      if (process != null && process.isAlive()) process.destroyForcibly();
-    }
+  @Override
+  public void close() {
+    manager.shutdown();
+    http.shutdownNow();
   }
 
   static String text(JsonObject o, String k) {
@@ -125,8 +105,7 @@ final class Music {
         host.equals("youtu.be")
             ? path.replaceFirst("^/", "")
             : path.startsWith("/shorts/") ? path.substring(8) : query(uri, "v");
-    if (!id.matches("[a-zA-Z0-9_-]{11}")) throw new IllegalArgumentException();
-    return List.of(new Track("Vídeo de YouTube", "", 0, id, ""));
+    return videos(youtube(id));
   }
 
   private byte[] get(String url, int max) throws Exception {
@@ -136,12 +115,15 @@ final class Music {
             .header("User-Agent", "Mozilla/5.0")
             .GET()
             .build();
-    var r = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
-    if (r.statusCode() != 200)
-      throw new PlaybackError(
-          "HTTP " + r.statusCode(), request.uri().getHost() + " HTTP " + r.statusCode(), false);
-    if (r.body().length > max) throw new IOException("Respuesta demasiado grande");
-    return r.body();
+    var r = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+    try (var body = r.body()) {
+      if (r.statusCode() != 200)
+        throw new PlaybackError(
+            "HTTP " + r.statusCode(), request.uri().getHost() + " HTTP " + r.statusCode(), false);
+      byte[] data = body.readNBytes(max + 1);
+      if (data.length > max) throw new IOException("Respuesta demasiado grande");
+      return data;
+    }
   }
 
   private List<Track> spotify(String type, String id) throws Exception {
@@ -175,74 +157,52 @@ final class Music {
           image = text(sources.getAsJsonArray().get(0).getAsJsonObject(), "url");
       }
       if (!title.isBlank())
-        result.add(new Track(cut(title), cut(artist), number(o, "duration") / 1000, "", image));
+        result.add(new Track(cut(title), cut(artist), number(o, "duration") / 1000, null, image));
       if (result.size() >= MAX) break;
     }
     return result;
   }
 
-  private static Track metadata(JsonObject o) {
-    String id = text(o, "id"), title = text(o, "title"), artist = text(o, "artist");
-    if (!id.matches("[a-zA-Z0-9_-]{11}")
-        || title.isBlank()
-        || title.startsWith("[Private")
-        || title.startsWith("[Deleted")) return null;
-    if (artist.isBlank()) artist = text(o, "channel");
-    if (artist.isBlank()) artist = text(o, "uploader");
-    return new Track(cut(title), cut(artist), number(o, "duration"), id, "");
-  }
-
-  // Solo las listas y las búsquedas necesitan una consulta antes de la reproducción.
-  private List<Track> videos(String source) throws Exception {
-    boolean search = source.startsWith("ytsearch");
-    String stage = search ? "Búsqueda de YouTube" : "Lista de YouTube";
-    Process process =
-        session
-            .start(
-                downloader(
-                    "--flat-playlist",
-                    "--playlist-end",
-                    "" + MAX,
-                    "--socket-timeout",
-                    "10",
-                    "--retries",
-                    "1",
-                    "--print",
-                    FIELDS,
-                    "--",
-                    source))
-            .getFirst();
-    var errors = new PlaybackError.Errors(process);
+  // Solo se llama desde los workers. El gestor está limitado a youtube-source.
+  private List<Track> videos(String source) throws PlaybackError {
+    AudioItem item;
     try {
-      var output = new FutureTask<>(() -> process.getInputStream().readNBytes(12000000));
-      Thread.ofPlatform().daemon().name("Parlante-lista").start(output);
-      byte[] raw = output.get(45, TimeUnit.SECONDS);
-      if (raw.length == 12000000)
-        throw new PlaybackError("Lista demasiado larga", stage + " excedió el límite", false);
-      if (!process.waitFor(3, TimeUnit.SECONDS)) throw new TimeoutException();
-      List<Track> result = new ArrayList<>();
-      for (String line : new String(raw, StandardCharsets.UTF_8).lines().toList()) {
-        if (line.isBlank()) continue;
-        Track track = metadata(JsonParser.parseString(line).getAsJsonObject());
-        if (track != null) result.add(track);
-      }
-      if (result.isEmpty()) {
-        if (process.exitValue() != 0)
-          throw PlaybackError.process(stage, process.exitValue(), errors.finish());
-        if (search)
-          throw new PlaybackError("Sin coincidencias", stage + " sin resultados públicos", true);
-      }
-      return result;
-    } catch (TimeoutException e) {
-      throw new PlaybackError("Tiempo agotado", stage + " agotó el tiempo de espera", false);
-    } finally {
-      terminate(process);
+      item = manager.loadItemSync(source);
+    } catch (RuntimeException | LinkageError e) {
+      throw PlaybackError.youtube(e);
     }
+    List<AudioTrack> tracks =
+        item instanceof AudioPlaylist list
+            ? list.getTracks()
+            : item instanceof AudioTrack t ? List.of(t) : List.of();
+    List<Track> result = new ArrayList<>();
+    for (var audio : tracks) {
+      var info = audio.getInfo();
+      if (info.isStream || info.identifier == null || !info.identifier.matches("[a-zA-Z0-9_-]{11}"))
+        continue;
+      String title = Objects.toString(info.title, "");
+      if (title.isBlank() || title.startsWith("[Private") || title.startsWith("[Deleted")) continue;
+      long length = audio.getDuration();
+      int seconds =
+          length > 0 && length != Long.MAX_VALUE
+              ? (int) Math.min(length / 1000, Integer.MAX_VALUE / 20)
+              : 0;
+      result.add(new Track(cut(title), cut(Objects.toString(info.author, "")), seconds, audio, ""));
+      if (result.size() == MAX) break;
+    }
+    if (result.isEmpty() && source.startsWith("ytsearch:"))
+      throw new PlaybackError(
+          "Sin coincidencias", "YouTube no encontró la canción de Spotify", true);
+    if (result.isEmpty() && source.contains("/watch?"))
+      throw new PlaybackError(
+          "Vídeo no disponible", "YouTube no devolvió una pista reproducible", true);
+    return result;
   }
 
   private List<Track> candidates(Track t) throws Exception {
-    if (!t.video.isEmpty()) return List.of(t);
-    List<Track> hits = videos("ytsearch3:" + t.title + " " + t.artist + " official audio");
+    if (t.video != null) return List.of(t);
+    List<Track> hits = videos("ytsearch:" + t.title + " " + t.artist + " official audio");
+    if (hits.size() > 3) hits = new ArrayList<>(hits.subList(0, 3));
     // Priorizar versiones de duración parecida y evitar saltar a mezclas largas.
     if (t.seconds > 0)
       hits.sort(
@@ -260,18 +220,11 @@ final class Music {
     return result;
   }
 
-  private static void terminate(Process process) {
-    if (process.isAlive()) {
-      process.descendants().forEach(ProcessHandle::destroyForcibly);
-      process.destroyForcibly();
-    }
-  }
-
   String cover(Track t) throws Exception {
     String url =
         t.image.matches("https://i\\.scdn\\.co/image/[0-9a-f]+")
             ? t.image
-            : "https://i.ytimg.com/vi/" + t.video + "/hqdefault.jpg";
+            : "https://i.ytimg.com/vi/" + t.video.getIdentifier() + "/hqdefault.jpg";
     var src = ImageIO.read(new ByteArrayInputStream(get(url, 2000000)));
     int w = src.getWidth(), h = src.getHeight(), r = Math.min(w, h) / 2;
     var img = new BufferedImage(72, 72, BufferedImage.TYPE_INT_RGB);
@@ -283,152 +236,112 @@ final class Music {
     return Base64.getEncoder().encodeToString(out.toByteArray());
   }
 
-  // 50 ms de PCM mono a 24 kHz. La cola acotada frena la descarga al pausar.
-  final class Stream implements AutoCloseable {
-    final BlockingQueue<byte[]> frames = new ArrayBlockingQueue<>(40);
-    volatile boolean ended, closed;
+  private final class Playback extends AudioEventAdapter {
+    final AudioPlayer player = manager.createPlayer();
     volatile PlaybackError failure;
-    private volatile List<Process> processes = List.of();
+    volatile boolean ended;
+    byte[] first;
+
+    Playback() {
+      player.addListener(this);
+    }
+
+    @Override
+    public void onTrackException(AudioPlayer player, AudioTrack track, FriendlyException e) {
+      failure = PlaybackError.youtube(e);
+    }
+
+    @Override
+    public void onTrackEnd(AudioPlayer player, AudioTrack track, AudioTrackEndReason reason) {
+      if (reason == AudioTrackEndReason.LOAD_FAILED && failure == null)
+        failure =
+            new PlaybackError("Fallo al reproducir", "LavaPlayer no pudo iniciar la pista", true);
+      ended = true;
+    }
+
+    byte[] poll() {
+      if (first != null) {
+        byte[] pcm = first;
+        first = null;
+        return pcm;
+      }
+      AudioFrame frame = player.provide();
+      return frame == null ? null : frame.getData();
+    }
+  }
+
+  final class Stream implements AutoCloseable {
+    private volatile Playback active;
+    private volatile boolean ready, closed;
 
     Track start(Track input, int offset) throws Exception {
-      List<Track> options = candidates(input);
+      var options = candidates(input);
       for (int i = 0; i < options.size(); i++) {
         if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        Track song = options.get(i);
+        Playback attempt = new Playback();
+        active = attempt;
         try {
-          return open(options.get(i), offset);
+          AudioTrack track = song.video.makeClone();
+          if (offset > 0 && track.isSeekable()) track.setPosition(offset * 1000L);
+          if (closed) throw new InterruptedException();
+          attempt.player.playTrack(track);
+          // Confirma que llegó audio antes de fijar una coincidencia de Spotify.
+          long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+          while (!closed) {
+            if (attempt.failure != null) throw attempt.failure;
+            byte[] first = attempt.poll();
+            if (first != null) {
+              attempt.first = first;
+              ready = true;
+              return song;
+            }
+            if (attempt.failure != null) throw attempt.failure;
+            if (attempt.ended)
+              throw new PlaybackError("Sin audio", "La pista terminó sin entregar audio", true);
+            if (System.nanoTime() > deadline)
+              throw new PlaybackError("Tiempo agotado", "YouTube no entregó audio en 30 s", false);
+            Thread.sleep(25);
+          }
+          throw new InterruptedException();
         } catch (PlaybackError e) {
           if (!e.retryTrack || i + 1 == options.size()) throw e;
+        } catch (RuntimeException | LinkageError e) {
+          throw PlaybackError.youtube(e);
+        } finally {
+          if (!ready || closed) attempt.player.destroy();
         }
       }
-      throw new PlaybackError("Sin coincidencias", "No se encontraron vídeos", true);
+      throw new PlaybackError("Sin coincidencias", "Sin pistas reproducibles en YouTube", true);
     }
 
-    private Track open(Track track, int offset) throws Exception {
-      // Una sola extracción por vídeo. Los metadatos no se mezclan con los bytes de audio.
-      Path info = track.seconds == 0 ? Files.createTempFile("viciont-track-", ".json") : null;
-      boolean started = false;
-      try {
-        var source =
-            downloader(
-                "--no-playlist",
-                "--no-progress",
-                "--no-simulate",
-                "--socket-timeout",
-                "12",
-                "--retries",
-                "1",
-                "-f",
-                "bestaudio[ext=webm]/bestaudio/best",
-                "-o",
-                "-");
-        if (info != null)
-          source
-              .command()
-              .addAll(
-                  List.of(
-                      "--print-to-file",
-                      "before_dl:" + FIELDS,
-                      info.toAbsolutePath().toString().replace("%", "%%")));
-        source.command().addAll(List.of("--", youtube(track.video)));
-        var audio =
-            new ProcessBuilder(
-                ff,
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-protocol_whitelist",
-                "pipe",
-                "-i",
-                "pipe:0",
-                "-ss",
-                "" + offset,
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "24000",
-                "-f",
-                "s16le",
-                "pipe:1");
-        processes = session.start(source, audio);
-        if (closed) throw new InterruptedException();
-        var ytErrors = new PlaybackError.Errors(processes.getFirst());
-        var ffErrors = new PlaybackError.Errors(processes.getLast());
-        InputStream in = processes.getLast().getInputStream();
-        byte[] first = in.readNBytes(2400);
-        if (first.length == 0) {
-          checkExit(ytErrors, ffErrors);
-          throw new PlaybackError("Sin audio", "FFmpeg terminó sin generar audio", true);
-        }
-        Track song = track;
-        if (info != null) {
-          try {
-            Track data = metadata(JsonParser.parseString(Files.readString(info)).getAsJsonObject());
-            if (data != null && data.video.equals(track.video)) song = data;
-          } catch (IOException | RuntimeException ignored) {
-            // Un título ausente no impide escuchar el audio.
-          }
-        }
-        if (closed) throw new InterruptedException();
-        frames.add(first);
-        Thread.ofPlatform()
-            .daemon()
-            .name("Parlante-audio")
-            .start(() -> pump(in, ytErrors, ffErrors));
-        started = true;
-        return song;
-      } finally {
-        if (!started) processes.forEach(Music::terminate);
-        if (info != null)
-          try {
-            Files.deleteIfExists(info);
-          } catch (IOException ignored) {
-          }
-      }
+    // En el hilo del servidor solo se consume una trama ya decodificada por tick.
+    byte[] poll() throws PlaybackError {
+      if (!ready) return null;
+      Playback p = active;
+      byte[] pcm = p.poll();
+      if (pcm == null && p.failure != null) throw p.failure;
+      return pcm;
     }
 
-    private void checkExit(PlaybackError.Errors ytErrors, PlaybackError.Errors ffErrors)
-        throws InterruptedException, PlaybackError {
-      Process ffmpeg = processes.getLast(), source = processes.getFirst();
-      if (!ffmpeg.waitFor(3, TimeUnit.SECONDS))
-        throw new PlaybackError("Tiempo agotado", "FFmpeg no terminó", false);
-      int ffCode = ffmpeg.exitValue();
-      if (!source.waitFor(3, TimeUnit.SECONDS)) {
-        if (ffCode != 0) throw PlaybackError.process("FFmpeg", ffCode, ffErrors.finish());
-        throw new PlaybackError("Tiempo agotado", "yt-dlp no terminó", false);
-      }
-      String ytDetail = ytErrors.finish();
-      if (source.exitValue() != 0
-          && !(ffCode != 0 && ytDetail.toLowerCase(Locale.ROOT).contains("broken pipe")))
-        throw PlaybackError.process("YouTube / yt-dlp", source.exitValue(), ytDetail);
-      if (ffCode != 0) throw PlaybackError.process("FFmpeg", ffCode, ffErrors.finish());
+    boolean ended() {
+      return ready && active.ended;
     }
 
-    private void pump(
-        InputStream in, PlaybackError.Errors ytErrors, PlaybackError.Errors ffErrors) {
-      try (in) {
-        while (!closed) {
-          byte[] data = in.readNBytes(2400);
-          if (data.length == 0) break;
-          while (!closed && !frames.offer(data, 200, TimeUnit.MILLISECONDS)) {}
-        }
-        if (!closed) checkExit(ytErrors, ffErrors);
-      } catch (PlaybackError e) {
-        failure = e;
-      } catch (Exception e) {
-        if (!closed)
-          failure =
-              new PlaybackError(
-                  "Audio interrumpido", "Lectura de audio: " + e.getClass().getSimpleName(), false);
-      } finally {
-        ended = true;
-        close();
-      }
+    boolean seek(int seconds) {
+      if (!ready) return false;
+      AudioTrack track = active.player.getPlayingTrack();
+      if (track == null || !track.isSeekable()) return false;
+      active.first = null;
+      track.setPosition(seconds * 1000L);
+      return true;
     }
 
+    @Override
     public void close() {
       closed = true;
-      processes.forEach(Music::terminate);
+      Playback p = active;
+      if (p != null) p.player.destroy();
     }
   }
 }

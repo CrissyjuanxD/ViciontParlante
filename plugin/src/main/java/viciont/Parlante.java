@@ -1,7 +1,6 @@
 package viciont;
 
 import com.google.gson.*;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
@@ -20,107 +19,36 @@ public final class Parlante extends JavaPlugin implements Listener {
   private final Map<UUID, View> views = new HashMap<>();
   private final Set<UUID> clients = new HashSet<>();
   private final ExecutorService workers = Executors.newFixedThreadPool(5);
-  private volatile Music music;
-  private volatile String installation = "Preparando audio";
+  private Music music;
   private int maxRadius, limit;
   private long tick;
-  private boolean ownerOnly;
-
-  private boolean checking;
-  private YouTubeSession session;
   private String lastPlaybackError;
 
   private void report(PlaybackError error) {
-    // yt-dlp puede incluir datos sensibles en stderr al leer un archivo incorrecto.
-    lastPlaybackError =
-        session.enabled() ? error.status : error.status + " — " + error.getMessage();
+    lastPlaybackError = error.status + " — " + error.getMessage();
     getLogger().warning("[Audio] " + lastPlaybackError);
-  }
-
-  private void prepareTools() {
-    var installer =
-        new ToolInstaller(getDataFolder().toPath(), getLogger(), message -> installation = message);
-    Map<String, String> settings = new HashMap<>();
-    for (String key : List.of("yt-dlp", "ffmpeg", "deno"))
-      settings.put(key, getConfig().getString(key, key));
-    boolean automatic = getConfig().getBoolean("instalacion-automatica", true);
-    workers.execute(
-        () -> {
-          try {
-            Music prepared = installer.prepare(settings, automatic, session);
-            installation = "Comprobando audio";
-            boolean ready = true;
-            for (var check : prepared.diagnostics()) {
-              if (Thread.currentThread().isInterrupted()) return;
-              if (check.error() != null) {
-                ready = false;
-                getLogger().warning(check.tool() + " - " + check.error());
-              }
-            }
-            if (ready) getLogger().info("Audio listo. yt-dlp, FFmpeg y Deno disponibles.");
-            else
-              getLogger()
-                  .warning(
-                      "Revisa /parlanteestado. Si aparece Permission denied, consulta si el"
-                          + " alojamiento permite ejecutar programas externos.");
-            music = prepared;
-          } catch (IOException | RuntimeException error) {
-            if (Thread.currentThread().isInterrupted()) return;
-            installation = "Error de instalación";
-            getLogger().log(java.util.logging.Level.SEVERE, "No se pudo preparar el audio", error);
-          }
-        });
   }
 
   public void onEnable() {
     saveDefaultConfig();
-    session =
-        new YouTubeSession(
-            getDataFolder().toPath(), getConfig().getBoolean("sesion-youtube", false), getLogger());
-    prepareTools();
+    music = new Music();
+    getLogger().info("LavaPlayer y YouTube Source iniciados. Controles compartidos.");
     getCommand("parlanteestado")
         .setExecutor(
             (sender, command, label, args) -> {
+              sender.sendMessage("§dViciontParlante §7· LavaPlayer 2.2.7 + YouTube Source 1.18.2");
               sender.sendMessage(
-                  "§bViciontParlante §7"
-                      + System.getProperty("os.name")
-                      + " "
-                      + System.getProperty("os.arch"));
-              if (music == null) {
-                sender.sendMessage(
-                    "§e" + installation + ". Consulta la consola para más detalles.");
-                return true;
-              }
+                  "§7Parlantes activos: §f"
+                      + speakers.values().stream().filter(Speaker::busy).count()
+                      + " / "
+                      + limit
+                      + " §7· Controles para todos a 6 bloques.");
               if (lastPlaybackError != null)
-                sender.sendMessage(
-                    "§eÚltimo fallo de audio desde el arranque: " + lastPlaybackError);
-              if (checking) {
-                sender.sendMessage("§eYa hay una comprobación en curso.");
-                return true;
-              }
-              checking = true;
-              CompletableFuture.supplyAsync(music::diagnostics, workers)
-                  .whenComplete(
-                      (results, error) -> {
-                        if (!isEnabled()) return;
-                        Bukkit.getScheduler()
-                            .runTask(
-                                this,
-                                () -> {
-                                  checking = false;
-                                  if (error != null)
-                                    sender.sendMessage(
-                                        "§cNo se pudieron comprobar las herramientas. "
-                                            + error.getMessage());
-                                  else
-                                    results.forEach(result -> sender.sendMessage(result.message()));
-                                });
-                      });
+                sender.sendMessage("§eÚltimo fallo desde el arranque: " + lastPlaybackError);
               return true;
             });
     maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
     limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
-    ownerOnly = getConfig().getBoolean("solo-propietario");
     Bukkit.getPluginManager().registerEvents(this, this);
     Bukkit.getMessenger().registerOutgoingPluginChannel(this, CHANNEL);
     Bukkit.getMessenger()
@@ -136,6 +64,7 @@ public final class Parlante extends JavaPlugin implements Listener {
   public void onDisable() {
     speakers.values().forEach(Speaker::halt);
     workers.shutdownNow();
+    if (music != null) music.close();
   }
 
   static String tag(Entity entity, String key) {
@@ -197,13 +126,6 @@ public final class Parlante extends JavaPlugin implements Listener {
     }
   }
 
-  private boolean controls(Player p, Speaker s) {
-    if (session.enabled() && !p.hasPermission("viciontparlante.youtube")) return false;
-    return !ownerOnly
-        || p.hasPermission("viciontparlante.admin")
-        || p.getUniqueId().toString().equals(tag(s.display, "mueble_dueno"));
-  }
-
   private void command(Player p, String command) {
     UUID id = p.getUniqueId();
     if (command.equals("hello")) {
@@ -221,7 +143,6 @@ public final class Parlante extends JavaPlugin implements Listener {
     v.last = tick;
     String[] parts = command.split(" ", 2);
     String arg = parts.length == 2 ? parts[1] : "";
-    if (!controls(p, s) && !parts[0].equals("page")) return;
     int n = 0;
     if (!arg.isEmpty() && !parts[0].equals("load")) {
       try {
@@ -268,7 +189,13 @@ public final class Parlante extends JavaPlugin implements Listener {
                 s.play(n, 0);
               }
             }
-            case "seek" -> s.play(s.index, Math.clamp(n, 0, length > 0 ? length - 1 : 3600));
+            case "seek" -> {
+              int target = Math.clamp(n, 0, length > 0 ? length - 1 : 3600);
+              if (s.stream != null && s.stream.seek(target)) {
+                s.frame = target * 20;
+                s.stalls = 0;
+              } else s.play(s.index, target);
+            }
           }
         }
       }
@@ -280,10 +207,6 @@ public final class Parlante extends JavaPlugin implements Listener {
   }
 
   private boolean canStart(Speaker s, Player p) {
-    if (music == null) {
-      p.sendMessage("§dViciontParlante §7" + installation);
-      return false;
-    }
     if (tick < s.nextAction) return false;
     if (!s.busy() && speakers.values().stream().filter(Speaker::busy).count() >= limit) {
       p.sendMessage("§cHay demasiados parlantes activos.");
@@ -339,7 +262,7 @@ public final class Parlante extends JavaPlugin implements Listener {
                             () -> {
                               if (version == token) ok.accept(result);
                             });
-                } catch (Exception ex) {
+                } catch (Exception | LinkageError ex) {
                   if (!Thread.currentThread().isInterrupted() && isEnabled())
                     Bukkit.getScheduler()
                         .runTask(
@@ -348,12 +271,6 @@ public final class Parlante extends JavaPlugin implements Listener {
                               if (version != token) return;
                               PlaybackError issue;
                               if (ex instanceof PlaybackError detail) issue = detail;
-                              else if (ex instanceof IOException
-                                  && ex.getMessage() != null
-                                  && ex.getMessage().startsWith("Cannot run program"))
-                                issue =
-                                    new PlaybackError(
-                                        "Revisa /parlanteestado", ex.getMessage(), false);
                               else if (ex instanceof java.net.http.HttpTimeoutException)
                                 issue = new PlaybackError("Tiempo agotado", error, false);
                               else if (ex instanceof IllegalArgumentException && loading)
@@ -471,8 +388,23 @@ public final class Parlante extends JavaPlugin implements Listener {
     }
 
     byte[] sample() {
+      if (loading) {
+        if (++stalls > 1200)
+          playbackFailed(
+              new PlaybackError("Tiempo agotado", "El enlace tardó más de 60 s en cargar", false));
+        return null;
+      }
       if (stream == null || paused) return null;
-      byte[] pcm = stream.frames.poll();
+      byte[] pcm;
+      try {
+        pcm = stream.poll();
+      } catch (PlaybackError e) {
+        playbackFailed(e);
+        return null;
+      } catch (RuntimeException | LinkageError e) {
+        playbackFailed(PlaybackError.youtube(e));
+        return null;
+      }
       if (pcm != null) {
         stalls = 0;
         failures = 0;
@@ -480,10 +412,8 @@ public final class Parlante extends JavaPlugin implements Listener {
         status = "Reproduciendo";
         return pcm;
       }
-      if (stream.ended) {
-        if (!stream.frames.isEmpty()) return null;
-        if (stream.failure != null) playbackFailed(stream.failure);
-        else next(true);
+      if (stream.ended()) {
+        next(true);
       } else if (++stalls > 1200) {
         playbackFailed(new PlaybackError("Tiempo agotado", "60 segundos sin recibir audio", false));
       }
@@ -537,8 +467,8 @@ public final class Parlante extends JavaPlugin implements Listener {
   private void send(Player p, View v, boolean open) {
     Speaker s = v.s;
     JsonObject o = new JsonObject();
-    o.addProperty("status", music == null ? installation : s.paused ? "En pausa" : s.status);
-    o.addProperty("edit", controls(p, s));
+    o.addProperty("status", s.paused ? "En pausa" : s.status);
+    o.addProperty("edit", true);
     o.addProperty("volume", s.volume);
     o.addProperty("radius", s.radius);
     o.addProperty("max", maxRadius);

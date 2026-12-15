@@ -1,15 +1,4 @@
 radio: 15
 radio-maximo: 48
 volumen: 75
-solo-propietario: false
 max-parlantes: 4
-# Descarga en segundo plano solo las herramientas que falten.
-instalacion-automatica: true
-yt-dlp: yt-dlp
-ffmpeg: ffmpeg
-deno: deno
-# Con los nombres predeterminados se busca primero en plugins/ViciontParlante/bin/
-# y después en el PATH del servidor. También puedes indicar rutas completas.
-# Solo para servidores de confianza. Requiere youtube-cookies.txt privado
-# y restringe los controles al permiso viciontparlante.youtube (OP por defecto).
-sesion-youtube: false
