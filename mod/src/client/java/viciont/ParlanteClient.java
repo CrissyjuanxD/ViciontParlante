@@ -1,0 +1,131 @@
+package viciont;
+
+import com.google.gson.JsonParser;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
+import javax.sound.sampled.*;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.networking.v1.*;
+import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.minecraft.network.RegistryByteBuf;
+import net.minecraft.network.codec.PacketCodec;
+import net.minecraft.network.packet.CustomPayload;
+import net.minecraft.sound.SoundCategory;
+import net.minecraft.util.Identifier;
+
+public final class ParlanteClient implements ClientModInitializer {
+  private record Message(byte[] bytes) implements CustomPayload {
+    static final Id<Message> ID = new Id<>(Identifier.of("viciontparlante", "player"));
+    static final PacketCodec<RegistryByteBuf, Message> CODEC =
+        PacketCodec.of(
+            (msg, buf) -> buf.writeBytes(msg.bytes),
+            buf -> {
+              int length = buf.readableBytes();
+              if (length > 32766) throw new IllegalArgumentException("Mensaje demasiado largo");
+              byte[] bytes = new byte[length];
+              buf.readBytes(bytes);
+              return new Message(bytes);
+            });
+
+    public Id<Message> getId() {
+      return ID;
+    }
+  }
+
+  private boolean joined;
+  private final ArrayBlockingQueue<byte[]> audio = new ArrayBlockingQueue<>(6);
+  private volatile boolean unavailable;
+  private volatile int session;
+
+  static void send(String command) {
+    if (ClientPlayNetworking.canSend(Message.ID))
+      ClientPlayNetworking.send(new Message(command.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  @Override
+  public void onInitializeClient() {
+    PayloadTypeRegistry.playS2C().register(Message.ID, Message.CODEC);
+    PayloadTypeRegistry.playC2S().register(Message.ID, Message.CODEC);
+    ClientTickEvents.END_CLIENT_TICK.register(
+        client -> {
+          if (client.player != null && !joined && ClientPlayNetworking.canSend(Message.ID)) {
+            send("hello");
+            joined = true;
+          }
+        });
+    ClientPlayConnectionEvents.DISCONNECT.register(
+        (handler, client) -> {
+          joined = false;
+          session++;
+          audio.clear();
+        });
+    Thread.ofPlatform().daemon().name("ViciontParlante").start(this::listen);
+    ClientPlayNetworking.registerGlobalReceiver(
+        Message.ID,
+        (msg, context) -> {
+          var client = context.client();
+          var bytes = msg.bytes();
+          if (bytes.length < 1) return;
+          if (bytes[0] == 1 && bytes.length == 2401) {
+            float gain =
+                client.options.getSoundVolume(SoundCategory.MASTER)
+                    * client.options.getSoundVolume(SoundCategory.MUSIC);
+            if (gain <= 0) return;
+            byte[] pcm = Arrays.copyOfRange(bytes, 1, bytes.length);
+            for (int i = 0; i < pcm.length; i += 2) {
+              int v = Math.round(((pcm[i] & 255) + (pcm[i + 1] << 8)) * gain);
+              pcm[i] = (byte) v;
+              pcm[i + 1] = (byte) (v >> 8);
+            }
+            if (!audio.offer(pcm)) {
+              audio.poll();
+              audio.offer(pcm);
+            }
+            return;
+          }
+          if (bytes[0] == 4) {
+            if (client.currentScreen instanceof PlayerScreen) client.setScreen(null);
+            return;
+          }
+          if (bytes[0] != 2 && bytes[0] != 3) return;
+          try {
+            var state =
+                JsonParser.parseString(
+                        new String(bytes, 1, bytes.length - 1, StandardCharsets.UTF_8))
+                    .getAsJsonObject();
+            if (bytes[0] == 2 && !(client.currentScreen instanceof PlayerScreen))
+              client.setScreen(new PlayerScreen());
+            if (client.currentScreen instanceof PlayerScreen screen)
+              screen.update(state, unavailable);
+          } catch (RuntimeException ignored) {
+          }
+        });
+  }
+
+  private void listen() {
+    var format = new AudioFormat(24000, 16, 1, true, false);
+    while (true) {
+      try {
+        byte[] frame = audio.take();
+        int current = session;
+        try (var line = AudioSystem.getSourceDataLine(format)) {
+          line.open(format, 9600);
+          unavailable = false;
+          line.start();
+          while (current == session && frame != null) {
+            line.write(frame, 0, frame.length);
+            frame = audio.poll(750, java.util.concurrent.TimeUnit.MILLISECONDS);
+          }
+        }
+      } catch (InterruptedException e) {
+        return;
+      } catch (Exception e) {
+        unavailable = true;
+        audio.clear();
+        java.util.concurrent.locks.LockSupport.parkNanos(2_000_000_000L);
+      }
+    }
+  }
+}

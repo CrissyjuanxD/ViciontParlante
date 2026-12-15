@@ -1,0 +1,8 @@
+name: ViciontParlante
+version: 1.0.0
+main: viciont.Parlante
+api-version: '1.21.11'
+depend: [OneBlockPlugin]
+permissions:
+  viciontparlante.admin:
+    default: op

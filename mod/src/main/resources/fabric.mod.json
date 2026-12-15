@@ -1,0 +1,6 @@
+{
+ "schemaVersion": 1, "id": "viciontparlante", "name": "ViciontParlante",
+ "version": "${version}", "environment": "client",
+ "entrypoints": {"client":["viciont.ParlanteClient"]},
+ "depends":{"fabricloader":">=0.19.3","fabric-api":"*","minecraft":"1.21.11","java":">=21"}
+}
