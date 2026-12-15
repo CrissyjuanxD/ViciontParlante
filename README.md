@@ -1,6 +1,6 @@
 # ViciontParlante
 
-Música compartida desde el mueble Parlante de OneBlockPlugin para Minecraft Java 1.21.11. Descarga los dos JAR en [Releases](https://github.com/CrissyjuanxD/ViciontParlante/releases).
+Música compartida desde el mueble Parlante de OneBlockPlugin para Minecraft Java 1.21.11. Descarga los dos JAR en [descargas](descargas/).
 
 ## Instalación
 
