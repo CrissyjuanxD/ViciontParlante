@@ -2,12 +2,48 @@
 
 Música compartida desde el mueble Parlante de OneBlockPlugin para Minecraft Java 1.21.11. Descarga los dos JAR en [descargas](descargas/).
 
+![Vista previa del parlante con una cola de ejemplo](docs/Parlante.png)
+
+La portada ocupa el lugar del altavoz cuando está disponible. El ecualizador responde a la mezcla de audio que recibe cada jugador. La imagen es una vista previa con datos de ejemplo.
+
 ## Instalación
 
-1. En el servidor usa Java 21, Paper 1.21.11 y OneBlockPlugin. Coloca el JAR **Paper** en `plugins/`.
-2. Instala [yt-dlp](https://github.com/yt-dlp/yt-dlp/releases), [FFmpeg](https://ffmpeg.org/download.html) y [Deno](https://deno.com/) en la máquina del servidor. Usa una versión actual de yt-dlp con soporte de JavaScript para YouTube. Los tres ejecutables deben estar disponibles en el PATH del proceso de Paper. Si tu hosting los restringe, consulta si admite ejecutables externos.
-3. Cada jugador que quiera escuchar instala Fabric Loader 0.19.3 o posterior, Fabric API para 1.21.11 y el JAR **Fabric** en `mods/`. El mod incluye la interfaz y funciona sin ViciontGuis.
-4. Reinicia el servidor. Si hace falta, configura las rutas absolutas de yt-dlp y ffmpeg en `plugins/ViciontParlante/config.yml` y reinicia de nuevo.
+1. Usa Java 21, Paper 1.21.11 y OneBlockPlugin en el servidor. Con el servidor apagado, coloca el JAR **Paper** en `plugins/`. Retira el JAR anterior si estás actualizando. Conserva la carpeta de configuración.
+2. Cada jugador que quiera escuchar instala Fabric Loader 0.19.3 o posterior, Fabric API para 1.21.11 y el JAR **Fabric** en `mods/`. El mod incluye la interfaz y funciona sin ViciontGuis.
+3. Inicia Paper y ejecuta `parlanteestado` desde la consola del panel o `/parlanteestado` como operador. Verás el sistema y la arquitectura del servidor, además del estado de yt-dlp, FFmpeg y Deno. Solo el servidor necesita estos tres programas. Si los tres muestran **OK**, ya puedes usar el parlante.
+
+## HolyHosting
+
+La consola de Minecraft acepta comandos de Paper. Para instalar programas con un plan de hosting compartido, consulta si tu plan permite ejecutar archivos externos y usa el gestor de archivos o SFTP. Si el proveedor ya los incluye, puedes usar los nombres del sistema o las rutas que te indique soporte.
+
+Si el comando muestra **Linux amd64** o **Linux x86_64** con glibc, descarga en tu computadora las herramientas que falten. Si ves otra arquitectura o usas Alpine con musl, pide a soporte las versiones compatibles.
+
+| Herramienta para Linux x86_64 | Archivo que debes subir |
+| --- | --- |
+| [yt-dlp autónomo](https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux) | Renombra `yt-dlp_linux` a `yt-dlp`. Esta distribución incluye los componentes de JavaScript de yt-dlp. |
+| [FFmpeg compilado por BtbN](https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz) | Descomprime el archivo `.tar.xz` y extrae `bin/ffmpeg`. |
+| [Deno](https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip) | Descomprime el ZIP y extrae `deno`. |
+
+1. Apaga el servidor. Crea la carpeta `bin` dentro de `plugins/ViciontParlante/` y sube los archivos extraídos. Debe quedar así.
+
+```text
+plugins/
+├── ViciontParlante-Paper-1.1.0.jar
+└── ViciontParlante/
+    ├── config.yml
+    └── bin/
+        ├── yt-dlp
+        ├── ffmpeg
+        └── deno
+```
+
+2. Asigna permiso de ejecución a los tres archivos. Por ejemplo, en FileZilla por SFTP, selecciona los tres, haz clic derecho, abre **Permisos de archivo** y escribe **755**. Si tu plan lo impide, consulta a soporte.
+3. Deja los nombres predeterminados en `config.yml`. El plugin busca primero en `bin/` y después en el PATH de Paper. Si vienes de 1.0.0, la ausencia de la clave `deno` usa el valor por defecto. Si soporte te da una ruta absoluta, puedes indicarla en la clave correspondiente.
+4. Inicia el servidor y ejecuta `parlanteestado` otra vez. **OK** indica que cada programa respondió a su comando de versión. La reproducción también necesita acceso saliente HTTPS y que los servicios acepten la IP del servidor. Los proveedores pueden restringir vídeos o pedir inicio de sesión.
+
+Si aparece `Permission denied` incluso con permisos 755, o el panel bloquea la instalación, envía este texto a soporte junto con el resultado del comando.
+
+> Uso Paper 1.21.11 con Java 21. ¿Mi plan permite que un plugin lance yt-dlp, ffmpeg y deno con ProcessBuilder desde plugins/ViciontParlante/bin/ y acceda por HTTPS a YouTube y Spotify? Si la carpeta bloquea la ejecución, ¿podrían instalar estas herramientas en el contenedor y darme sus rutas absolutas?
 
 ## En el juego
 
@@ -28,4 +64,4 @@ En config.yml, `radio`, `radio-maximo`, `volumen` y `max-parlantes` fijan los va
 ## Compilación con JDK 21
 
 - En `plugin/` ejecuta `mvn package`. El JAR se genera en `target/`.
-- En `mod/` ejecuta `./gradlew assemble` o `gradlew.bat assemble`. El JAR instalable de `build/libs/` es el que termina en `1.0.0.jar`.
+- En `mod/` ejecuta `./gradlew assemble` o `gradlew.bat assemble`. El JAR instalable de `build/libs/` es el que termina en `1.1.0.jar`.

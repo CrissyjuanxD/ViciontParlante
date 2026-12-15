@@ -15,14 +15,51 @@ import javax.imageio.ImageIO;
 final class Music {
   record Track(String title, String artist, int seconds, String video, String image) {}
 
-  private final String yt, ff;
+  private final String yt, ff, deno;
   private static final int MAX = 100;
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(7)).build();
 
-  Music(String yt, String ff) {
+  Music(String yt, String ff, String deno) {
     this.yt = yt;
     this.ff = ff;
+    this.deno = deno;
+  }
+
+  private ProcessBuilder downloader(String... args) {
+    String runtime = deno.equals("deno") ? "deno" : "deno:" + deno;
+    List<String> cmd = new ArrayList<>(List.of(yt, "--ignore-config", "--js-runtimes", runtime));
+    if (new File(ff).isAbsolute()) cmd.addAll(List.of("--ffmpeg-location", ff));
+    cmd.addAll(List.of(args));
+    return new ProcessBuilder(cmd);
+  }
+
+  List<String> diagnostics() {
+    return List.of(
+        check("yt-dlp", yt, "--version"),
+        check("FFmpeg", ff, "-version"),
+        check("Deno", deno, "--version"));
+  }
+
+  private static String check(String name, String path, String arg) {
+    Process process = null;
+    String prefix = name + " (" + path + ") ";
+    try {
+      process =
+          new ProcessBuilder(path, arg)
+              .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+              .redirectError(ProcessBuilder.Redirect.DISCARD)
+              .start();
+      if (!process.waitFor(10, TimeUnit.SECONDS)) return prefix + "§cTiempo agotado";
+      return prefix + (process.exitValue() == 0 ? "§aOK" : "§cError " + process.exitValue());
+    } catch (IOException e) {
+      return prefix + "§c" + e.getMessage();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return prefix + "§cInterrumpido";
+    } finally {
+      if (process != null && process.isAlive()) process.destroyForcibly();
+    }
   }
 
   static String text(JsonObject o, String k) {
@@ -128,9 +165,7 @@ final class Music {
 
   private List<Track> videos(String source) throws Exception {
     Process process =
-        new ProcessBuilder(
-                yt,
-                "--ignore-config",
+        downloader(
                 "--no-warnings",
                 "--flat-playlist",
                 "--playlist-end",
@@ -204,9 +239,7 @@ final class Music {
     synchronized void start(Track track, int offset) throws IOException {
       if (closed) return;
       var source =
-          new ProcessBuilder(
-              yt,
-              "--ignore-config",
+          downloader(
               "--no-playlist",
               "--socket-timeout",
               "12",

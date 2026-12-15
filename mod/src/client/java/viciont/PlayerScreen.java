@@ -15,10 +15,10 @@ import net.minecraft.util.Identifier;
 
 final class PlayerScreen extends Screen {
   private static final Identifier COVER = Identifier.of("viciontparlante", "portada");
-  private static final int MINT = 0xff99ef94,
-      PURPLE = 0xffbc8aff,
+  private static final int CYAN = 0xff6fe6e0,
+      AMBER = 0xffffbc55,
       WHITE = 0xfff4efff,
-      GRAY = 0xffbcb6cb;
+      GRAY = 0xffbac3ce;
 
   private record Hit(int x, int y, int w, int h, IntConsumer action) {
     boolean contains(int a, int b) {
@@ -50,12 +50,13 @@ final class PlayerScreen extends Screen {
 
   @Override
   protected void init() {
-    x = (width - 312) / 2;
-    y = (height - 222) / 2;
+    x = (width - 316) / 2;
+    y = (height - 232) / 2;
     String url = field == null ? "" : field.getText();
     field =
         addDrawableChild(
-            new TextFieldWidget(textRenderer, x + 10, y + 26, 235, 18, Text.literal("Enlace")));
+            new TextFieldWidget(textRenderer, x + 17, y + 30, 226, 12, Text.literal("Enlace")));
+    field.setDrawsBackground(false);
     field.setMaxLength(800);
     field.setPlaceholder(Text.literal("Pega un enlace de YouTube o Spotify"));
     field.setText(url);
@@ -144,34 +145,158 @@ final class PlayerScreen extends Screen {
     c.drawTextWithShadow(textRenderer, s, x + a, y + b, color);
   }
 
-  private void button(DrawContext c, String text, int a, int b, int w, int color, Runnable act) {
-    Hit h = new Hit(a, b, w, 16, i -> act.run());
-    hits.add(h);
-    boolean hot = h.contains(mx, my);
-    rect(c, a, b + 1, w, 15, 0xff06060a);
-    rect(c, a + 1, b, w - 2, 15, hot ? 0xff55436e : 0xff322d40);
-    rect(c, a + 2, b, w - 4, 1, hot ? color : 0xff605573);
-    label(c, text, a + (w - textRenderer.getWidth(text)) / 2, b + 4, color, w);
+  private void sprite(DrawContext c, String name, int a, int b, int w, int h) {
+    c.drawTexture(
+        RenderPipelines.GUI_TEXTURED,
+        Identifier.of("viciontparlante", "textures/gui/" + name + ".png"),
+        x + a,
+        y + b,
+        0f,
+        0f,
+        w,
+        h,
+        w,
+        h);
   }
 
-  private void bar(
-      DrawContext c, int a, int b, int w, int value, int max, String command, int color) {
-    rect(c, a, b, w, 4, 0xff423d4d);
-    if (max <= 0) return;
-    int amount = (int) (Math.clamp(value / (double) max, 0, 1) * w);
-    rect(c, a, b, amount, 4, color);
-    rect(c, a + Math.max(0, amount - 2), b - 1, 2, 6, WHITE);
-    hits.add(
-        new Hit(
-            a,
+  private boolean area(int a, int b, int w, int h, boolean enabled, IntConsumer action) {
+    if (!enabled) return false;
+    Hit hit = new Hit(a, b, w, h, action);
+    hits.add(hit);
+    return hit.contains(mx, my);
+  }
+
+  private void arrow(DrawContext c, int a, int b, int direction, int color) {
+    for (int i = 0; i < 5; i++) rect(c, a + direction * i, b - 4 + i, 1, 9 - i * 2, color);
+  }
+
+  private void key(DrawContext c, int center, String command) {
+    boolean play = command.equals("pause");
+    int size = play ? 31 : 25;
+    int a = center - size / 2, b = 151 - size / 2;
+    boolean hot = area(a, b, size, size, on("edit"), i -> ParlanteClient.send(command));
+    sprite(c, hot ? "luz" : play ? "ambar" : "tecla", a, b, size, size);
+    int color = hot ? CYAN : play ? AMBER : WHITE;
+    switch (command) {
+      case "prev", "next" -> {
+        int sign = command.equals("prev") ? -1 : 1;
+        arrow(c, center - 3 * sign, 151, sign, color);
+        rect(c, center + 5 * sign - 1, 147, 2, 9, color);
+      }
+      case "stop" -> rect(c, center - 3, 148, 7, 7, 0xffff8686);
+      case "pause" -> {
+        if (on("playing")) {
+          rect(c, center - 4, 146, 3, 11, color);
+          rect(c, center + 2, 146, 3, 11, color);
+        } else {
+          for (int i = 0; i < 9; i++)
+            rect(c, center - 3 + i, 146 + i * 5 / 8, 1, 11 - 2 * (i * 5 / 8), color);
+        }
+      }
+      default -> {
+        String text = center < 95 ? "-10" : "+10";
+        label(c, text, center - textRenderer.getWidth(text) / 2, 147, color, 20);
+      }
+    }
+  }
+
+  private void meter(
+      DrawContext c, String title, int b, String key, int min, int max, int color, String unit) {
+    int value = num(key);
+    label(c, title, 18, b, WHITE, 46);
+    boolean hot =
+        area(
+            65,
             b - 3,
-            w,
-            10,
-            i -> ParlanteClient.send(command + " " + Math.round(i * max / (float) (w - 1)))));
+            95,
+            14,
+            on("edit") && max > min,
+            i -> ParlanteClient.send(key + " " + (min + Math.round(i * (max - min) / 94f))));
+    for (int i = 0; i < 19; i++) {
+      int shade = i < Math.round(value * 19f / Math.max(1, max)) ? color : 0xff343b43;
+      rect(c, 65 + i * 5, b, 4, 8, shade);
+      rect(c, 65 + i * 5, b, 4, 1, shade == color ? WHITE : 0xff4b515b);
+    }
+    label(c, value + unit, 166, b, hot ? WHITE : color, 34);
   }
 
   private String time(int seconds) {
     return "%d:%02d".formatted(seconds / 60, seconds % 60);
+  }
+
+  private void display(DrawContext c) {
+    if (art)
+      c.drawTexture(RenderPipelines.GUI_TEXTURED, COVER, x + 16, y + 54, 0f, 0f, 60, 60, 60, 60);
+    label(c, num("size") == 0 ? "Tu música" : str("title"), 82, 55, WHITE, 117);
+    label(c, str("artist"), 82, 67, GRAY, 117);
+    label(
+        c,
+        unavailable ? "Sin salida de audio" : str("status"),
+        82,
+        78,
+        unavailable ? 0xffff8686 : CYAN,
+        117);
+    for (int i = 0; i < 16; i++) {
+      int bars = on("playing") ? Math.round(4 * ParlanteClient.band(i)) : 0;
+      for (int j = 0; j < 4; j++)
+        rect(c, 82 + 7 * i, 99 - 3 * j, 5, 2, j >= bars ? 0xff262c33 : j == 3 ? AMBER : CYAN);
+    }
+    int pos = num("time"), duration = num("duration");
+    label(c, time(pos) + " / " + time(duration), 82, 105, GRAY, 117);
+    boolean hot =
+        area(
+            17,
+            116,
+            181,
+            10,
+            on("edit") && duration > 0,
+            i -> ParlanteClient.send("seek " + Math.round(i / 180f * duration)));
+    int width = duration > 0 ? Math.clamp(Math.round(180f * pos / duration), 0, 180) : 0;
+    rect(c, 17, 119, 181, 3, 0xff363e46);
+    if (width > 0) rect(c, 17, 119, width, 3, AMBER);
+    rect(c, 16 + width, 117, 3, 7, hot ? CYAN : WHITE);
+  }
+
+  private void queue(DrawContext c) {
+    int page = num("page"), pages = Math.max(1, (num("size") + 4) / 5);
+    label(c, "Cola", 218, 55, AMBER, 44);
+    String count = "" + num("size");
+    label(c, count, 298 - textRenderer.getWidth(count), 55, GRAY, 30);
+    rect(c, 217, 65, 82, 1, 0xff353b45);
+    if (num("size") == 0) label(c, "Sin canciones", 218, 77, GRAY, 81);
+    if (state.has("titles")) {
+      JsonArray titles = state.getAsJsonArray("titles");
+      for (int i = 0; i < titles.size(); i++) {
+        int index = page * 5 + i, b = 68 + i * 21;
+        boolean active = index == num("index");
+        boolean hot = area(215, b, 86, 21, on("edit"), k -> ParlanteClient.send("pick " + index));
+        if (hot || active) rect(c, 215, b, 86, 20, hot ? 0xff374451 : 0xff193439);
+        rect(c, 217, b + 3, 2, 14, active ? CYAN : 0xff394049);
+        String title = titles.get(i).getAsString();
+        String line = textRenderer.trimToWidth(title, 76);
+        if (line.length() < title.length() && line.lastIndexOf(' ') > 4)
+          line = line.substring(0, line.lastIndexOf(' '));
+        String rest = title.substring(line.length()).strip();
+        int color = active ? CYAN : hot ? WHITE : GRAY;
+        label(c, line, 223, b + (rest.isEmpty() ? 6 : 1), color, 76);
+        if (!rest.isEmpty()) label(c, rest, 223, b + 11, color, 76);
+      }
+    }
+    rect(c, 217, 174, 82, 1, 0xff353b45);
+    for (int sign : new int[] {-1, 1}) {
+      int a = 258 + sign * 33;
+      boolean enabled = page + sign >= 0 && page + sign < pages;
+      boolean hot =
+          area(a - 9, 176, 19, 16, enabled, i -> ParlanteClient.send("page " + (page + sign)));
+      arrow(c, a - 2 * sign, 184, sign, !enabled ? 0xff444951 : hot ? CYAN : WHITE);
+    }
+    String pagesText = (page + 1) + " / " + pages;
+    label(c, pagesText, 258 - textRenderer.getWidth(pagesText) / 2, 180, GRAY, 48);
+    boolean hot = area(215, 195, 86, 20, on("edit"), i -> ParlanteClient.send("shuffle"));
+    rect(c, 216, 196, 84, 17, hot ? 0xff434956 : 0xff2a2f37);
+    label(c, "Aleatorio", 219, 201, WHITE, 55);
+    rect(c, 276, 200, 20, 9, 0xff101318);
+    rect(c, on("shuffle") ? 286 : 277, 201, 9, 7, on("shuffle") ? CYAN : GRAY);
   }
 
   @Override
@@ -179,89 +304,27 @@ final class PlayerScreen extends Screen {
     mx = mouseX - x;
     my = mouseY - y;
     hits.clear();
-    rect(c, 0, 3, 312, 216, 0xff65606c);
-    rect(c, 3, 0, 306, 222, 0xff65606c);
-    rect(c, 2, 4, 308, 214, 0xff131219);
-    rect(c, 4, 2, 304, 218, 0xff131219);
-    for (int i = 0; i < 4; i++) {
-      int a = i % 2 == 0 ? 3 : 297, b = i < 2 ? 2 : 208, color = i == 0 || i == 3 ? MINT : PURPLE;
-      rect(c, a, b, 12, 2, color);
-      rect(c, a, b, 2, 11, color);
-      rect(c, a, b + 9, 9, 2, color);
-      rect(c, a + 7, b + 5, 2, 5, color);
-      rect(c, a + 5, b + 5, 4, 2, color);
+    sprite(c, "carcasa", 0, 0, 316, 232);
+    boolean exit = area(290, 5, 14, 15, true, i -> close());
+    for (int i = 0; i < 7; i++) {
+      int color = exit ? 0xffff7878 : WHITE;
+      rect(c, 293 + i, 9 + i, 2, 1, color);
+      rect(c, 293 + i, 15 - i, 2, 1, color);
     }
-    label(c, "VICIONT", 19, 10, PURPLE, 56);
-    label(c, "PARLANTE", 70, 10, MINT, 62);
-    label(c, on("edit") ? "ONEBLOCK" : "Solo escucha", 206, 10, GRAY, 76);
-    button(c, "×", 280, 6, 16, 0xffff9baf, this::close);
-    button(c, "Cargar", 248, 27, 54, MINT, this::load);
-    rect(c, 10, 51, 72, 72, 0xff282235);
-    if (art)
-      c.drawTexture(RenderPipelines.GUI_TEXTURED, COVER, x + 10, y + 51, 0, 0, 72, 72, 72, 72);
-    else
-      for (int i = 0; i < 9; i++) {
-        int h = new int[] {8, 16, 28, 19, 40, 27, 15, 22, 8}[i];
-        rect(c, 20 + i * 6, 87 - h / 2, 4, h, i % 2 == 0 ? MINT : PURPLE);
-      }
-    label(c, num("size") == 0 ? "Tu música" : str("title"), 90, 53, WHITE, 211);
-    label(c, str("artist"), 90, 65, GRAY, 211);
-    label(
-        c,
-        unavailable ? "Sin salida de audio" : str("status"),
-        90,
-        78,
-        unavailable ? 0xffff9999 : MINT,
-        139);
-    String clock = time(num("time")) + " / " + time(num("duration"));
-    label(c, clock, 302 - textRenderer.getWidth(clock), 78, GRAY, 82);
-    bar(c, 90, 93, 211, num("time"), num("duration"), "seek", PURPLE);
-    button(c, "|<", 90, 105, 23, WHITE, () -> ParlanteClient.send("prev"));
-    button(c, "-10", 115, 105, 28, GRAY, () -> ParlanteClient.send("seek " + (num("time") - 10)));
-    button(
-        c,
-        on("playing") ? "Pausa" : "Play",
-        145,
-        105,
-        44,
-        MINT,
-        () -> ParlanteClient.send("pause"));
-    button(c, "+10", 191, 105, 28, GRAY, () -> ParlanteClient.send("seek " + (num("time") + 10)));
-    button(c, ">|", 221, 105, 23, WHITE, () -> ParlanteClient.send("next"));
-    button(c, "Parar", 246, 105, 55, 0xffffa0a8, () -> ParlanteClient.send("stop"));
-    label(c, "Vol. " + num("volume") + "%", 10, 131, WHITE, 59);
-    bar(c, 69, 133, 82, num("volume"), 100, "volume", MINT);
-    label(c, "Radio " + num("radius") + " m", 161, 131, WHITE, 64);
-    bar(c, 226, 133, 75, num("radius"), num("max"), "radius", PURPLE);
-    rect(c, 10, 144, 292, 1, 0xff454153);
-    label(c, "Cola · " + num("size"), 11, 152, PURPLE, 95);
-    button(
-        c,
-        "Aleatorio",
-        112,
-        148,
-        69,
-        on("shuffle") ? MINT : GRAY,
-        () -> ParlanteClient.send("shuffle"));
-    button(c, "<", 205, 148, 23, WHITE, () -> ParlanteClient.send("page " + (num("page") - 1)));
-    label(c, (num("page") + 1) + " / " + Math.max(1, (num("size") + 4) / 5), 234, 152, WHITE, 42);
-    button(c, ">", 279, 148, 22, WHITE, () -> ParlanteClient.send("page " + (num("page") + 1)));
-    if (state.has("titles")) {
-      JsonArray titles = state.getAsJsonArray("titles");
-      for (int i = 0; i < titles.size(); i++) {
-        int idx = num("page") * 5 + i, b = 165 + i * 10;
-        Hit h = new Hit(15, b, 282, 10, n -> ParlanteClient.send("pick " + idx));
-        hits.add(h);
-        if (h.contains(mx, my)) rect(c, 15, b, 282, 10, 0xff362845);
-        label(
-            c,
-            (idx + 1) + ". " + titles.get(i).getAsString(),
-            18,
-            b + 1,
-            idx == num("index") ? MINT : GRAY,
-            276);
-      }
-    }
+    boolean loadHot = area(251, 23, 52, 21, on("edit"), i -> load());
+    rect(c, 253, 25, 48, 16, loadHot ? 0xff326061 : 0xff243f43);
+    rect(c, 254, 25, 46, 1, loadHot ? WHITE : CYAN);
+    label(c, on("edit") ? "Cargar" : "Oyente", 259, 30, CYAN, 41);
+    display(c);
+    key(c, 35, "prev");
+    key(c, 63, "seek " + Math.max(0, num("time") - 10));
+    key(c, 95, "pause");
+    key(c, 127, "seek " + (num("time") + 10));
+    key(c, 155, "next");
+    key(c, 182, "stop");
+    meter(c, "Volumen", 183, "volume", 0, 100, CYAN, "%");
+    meter(c, "Radio", 201, "radius", 3, num("max"), AMBER, " m");
+    queue(c);
     super.render(c, mouseX, mouseY, delta);
   }
 }

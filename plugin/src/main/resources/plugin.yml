@@ -1,8 +1,12 @@
 name: ViciontParlante
-version: 1.0.0
+version: 1.1.0
 main: viciont.Parlante
 api-version: '1.21.11'
 depend: [OneBlockPlugin]
 permissions:
   viciontparlante.admin:
     default: op
+commands:
+  parlanteestado:
+    description: Comprueba si Paper puede ejecutar yt-dlp, FFmpeg y Deno
+    permission: viciontparlante.admin

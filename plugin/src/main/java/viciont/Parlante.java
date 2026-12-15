@@ -1,6 +1,7 @@
 package viciont;
 
 import com.google.gson.*;
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.*;
@@ -24,11 +25,52 @@ public final class Parlante extends JavaPlugin implements Listener {
   private long tick;
   private boolean ownerOnly;
 
+  private boolean checking;
+
+  private String executable(String name) {
+    String value = getConfig().getString(name, name).strip();
+    if (value.isEmpty() || value.equals(name)) {
+      File local = new File(getDataFolder(), "bin/" + name);
+      return local.isFile() ? local.getAbsolutePath() : name;
+    }
+    File file = new File(value);
+    return file.getParent() == null ? value : file.getAbsolutePath();
+  }
+
   public void onEnable() {
     saveDefaultConfig();
-    music =
-        new Music(
-            getConfig().getString("yt-dlp", "yt-dlp"), getConfig().getString("ffmpeg", "ffmpeg"));
+    music = new Music(executable("yt-dlp"), executable("ffmpeg"), executable("deno"));
+    getCommand("parlanteestado")
+        .setExecutor(
+            (sender, command, label, args) -> {
+              sender.sendMessage(
+                  "§bViciontParlante §7"
+                      + System.getProperty("os.name")
+                      + " "
+                      + System.getProperty("os.arch"));
+              if (checking) {
+                sender.sendMessage("§eYa hay una comprobación en curso.");
+                return true;
+              }
+              checking = true;
+              CompletableFuture.supplyAsync(music::diagnostics, workers)
+                  .whenComplete(
+                      (results, error) -> {
+                        if (!isEnabled()) return;
+                        Bukkit.getScheduler()
+                            .runTask(
+                                this,
+                                () -> {
+                                  checking = false;
+                                  if (error != null)
+                                    sender.sendMessage(
+                                        "§cNo se pudieron comprobar las herramientas. "
+                                            + error.getMessage());
+                                  else results.forEach(sender::sendMessage);
+                                });
+                      });
+              return true;
+            });
     maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
     limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
     ownerOnly = getConfig().getBoolean("solo-propietario");

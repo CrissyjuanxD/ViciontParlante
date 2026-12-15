@@ -104,6 +104,32 @@ public final class ParlanteClient implements ClientModInitializer {
         });
   }
 
+  private static volatile float[] levels = new float[16];
+  private static volatile long sampled;
+
+  static float band(int index) {
+    return System.nanoTime() - sampled < 200_000_000L ? levels[index] : 0;
+  }
+
+  // Goertzel on a 50 ms frame of the local 24 kHz mono mix.
+  private static void spectrum(byte[] pcm) {
+    float[] next = new float[levels.length];
+    for (int i = 0; i < next.length; i++) {
+      double coefficient = 2 * Math.cos(2 * Math.PI * 60 * Math.pow(1.39, i) / 24000);
+      double a = 0, b = 0;
+      for (int j = 0; j < pcm.length; j += 2) {
+        int sample = (pcm[j] & 255) + (pcm[j + 1] << 8);
+        double v = sample + coefficient * a - b;
+        b = a;
+        a = v;
+      }
+      double magnitude = Math.sqrt(Math.max(0, a * a + b * b - coefficient * a * b)) / 600;
+      next[i] = (float) Math.clamp(Math.log1p(magnitude / 14) / 5, levels[i] * 0.79, 1);
+    }
+    levels = next;
+    sampled = System.nanoTime();
+  }
+
   private void listen() {
     var format = new AudioFormat(24000, 16, 1, true, false);
     while (true) {
@@ -115,6 +141,7 @@ public final class ParlanteClient implements ClientModInitializer {
           unavailable = false;
           line.start();
           while (current == session && frame != null) {
+            spectrum(frame);
             line.write(frame, 0, frame.length);
             frame = audio.poll(750, java.util.concurrent.TimeUnit.MILLISECONDS);
           }

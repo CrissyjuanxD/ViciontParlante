@@ -5,3 +5,6 @@ solo-propietario: false
 max-parlantes: 4
 yt-dlp: yt-dlp
 ffmpeg: ffmpeg
+deno: deno
+# Con los nombres predeterminados se busca primero en plugins/ViciontParlante/bin/
+# y después en el PATH del servidor. También puedes indicar rutas completas.
