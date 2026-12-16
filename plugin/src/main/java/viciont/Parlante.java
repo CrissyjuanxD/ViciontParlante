@@ -19,7 +19,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
   static final int PROTOCOL = 4;
-  static final String MOD = "ViciontParlante-Fabric-2.2.0.jar";
+  static final String MOD = "ViciontParlante-Fabric-2.3.0.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
@@ -147,6 +147,17 @@ public final class Parlante extends JavaPlugin implements Listener {
     if (!(Bukkit.getEntity(id) instanceof ItemDisplay d) || !"parlante".equals(tag(d, "mueble")))
       return;
     e.setCancelled(true);
+    if (clients.get(p.getUniqueId()) == null) {
+      // Puede que su mod aún no haya saludado (acaba de entrar): se le pregunta y se reintenta.
+      ask(p);
+      Bukkit.getScheduler().runTaskLater(this, () -> open(p, id, d), 12);
+      return;
+    }
+    open(p, id, d);
+  }
+
+  private void open(Player p, UUID id, ItemDisplay d) {
+    if (!p.isOnline() || !d.isValid()) return;
     Integer version = clients.get(p.getUniqueId());
     if (version == null) {
       p.sendMessage("§dInstala " + MOD + " (Fabric) en tu cliente para usar el parlante.");
@@ -163,9 +174,27 @@ public final class Parlante extends JavaPlugin implements Listener {
     send(p, view, true);
   }
 
+  /** Pide al mod del jugador que salude. Si no tiene el mod, el mensaje se ignora. */
+  private void ask(Player p) {
+    if (p.isOnline()) p.sendPluginMessage(this, CHANNEL, new byte[] {7});
+  }
+
+  @EventHandler
+  public void join(PlayerJoinEvent e) {
+    Player p = e.getPlayer();
+    // El cliente registra el canal unos instantes después de entrar: se pregunta varias veces.
+    for (long delay : new long[] {20, 60, 160})
+      Bukkit.getScheduler().runTaskLater(this, () -> {
+        if (p.isOnline() && !modded(p.getUniqueId())) ask(p);
+      }, delay);
+  }
+
   @EventHandler
   public void quit(PlayerQuitEvent e) {
     UUID id = e.getPlayer().getUniqueId();
+    // Al reconectar muy rápido, la salida de la sesión vieja puede llegar después de la nueva.
+    Player current = Bukkit.getPlayer(id);
+    if (current != null && current != e.getPlayer()) return;
     clients.remove(id);
     views.remove(id);
     uploads.remove(id);
@@ -185,9 +214,15 @@ public final class Parlante extends JavaPlugin implements Listener {
         version = arg.isEmpty() ? 1 : Integer.parseInt(arg.strip());
       } catch (NumberFormatException ignored) {
       }
-      clients.put(id, version);
-      if (version != PROTOCOL)
-        p.sendMessage("§dTu mod ViciontParlante es de otra versión. Usa " + MOD + ".");
+      Integer before = clients.put(id, version);
+      if (version != PROTOCOL) {
+        if (before == null) p.sendMessage("§dTu mod ViciontParlante es de otra versión. Usa " + MOD + ".");
+        return;
+      }
+      p.sendPluginMessage(this, CHANNEL, new byte[] {8});
+      // Si entra donde ya suena un parlante, recibe la canción por donde va sin esperar.
+      for (Speaker s : speakers.values())
+        if (s.active && s.display.isValid() && s.display.getWorld() == p.getWorld()) s.dirty = true;
       return;
     }
     if (!modded(id)) return;

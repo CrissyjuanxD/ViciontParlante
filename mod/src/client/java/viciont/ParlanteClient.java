@@ -38,7 +38,12 @@ public final class ParlanteClient implements ClientModInitializer {
   }
 
   private static final Map<UUID, SpeakerPlayer> players = new HashMap<>();
-  private static boolean joined;
+  // Saludo con el servidor: se repite hasta que confirma, y otra vez en cada conexión o cambio de
+  // servidor (con proxies como Velocity no hay desconexión entre servidores).
+  private static Object connection;
+  private static boolean welcomed;
+  private static int hellos;
+  private static long nextHello;
 
   static void send(String command) {
     if (ClientPlayNetworking.canSend(Message.ID))
@@ -75,9 +80,20 @@ public final class ParlanteClient implements ClientModInitializer {
     PayloadTypeRegistry.playC2S().register(Message.ID, Message.CODEC);
     ClientTickEvents.END_CLIENT_TICK.register(
         client -> {
-          if (client.player != null && !joined && ClientPlayNetworking.canSend(Message.ID)) {
+          Object handler = client.getNetworkHandler();
+          if (handler != connection) {
+            connection = handler;
+            welcomed = false;
+            hellos = 0;
+            nextHello = 0;
+            stopAll();
+          }
+          long now = System.currentTimeMillis();
+          if (handler != null && client.player != null && !welcomed && hellos < 8 && now >= nextHello
+              && ClientPlayNetworking.canSend(Message.ID)) {
             send("hello " + PROTOCOL);
-            joined = true;
+            hellos++;
+            nextHello = now + 2500;
           }
           if (!players.isEmpty()) players.values().removeIf(p -> !p.tick(client));
         });
@@ -85,7 +101,8 @@ public final class ParlanteClient implements ClientModInitializer {
         (handler, client) ->
             client.execute(
                 () -> {
-                  joined = false;
+                  connection = null;
+                  welcomed = false;
                   stopAll();
                 }));
     ClientLifecycleEvents.CLIENT_STOPPING.register(
@@ -118,6 +135,12 @@ public final class ParlanteClient implements ClientModInitializer {
         if (client.currentScreen instanceof PlayerScreen) client.setScreen(null);
       }
       case 5 -> sync(JsonParser.parseString(text).getAsJsonObject());
+      case 7 -> { // el servidor no sabe que tenemos el mod: saludar ya
+        welcomed = false;
+        hellos = 0;
+        nextHello = 0;
+      }
+      case 8 -> welcomed = true;
       case 6 -> {
         SpeakerPlayer p = player(text.strip());
         if (p != null) {

@@ -95,7 +95,9 @@ final class Resolver implements AutoCloseable {
           Pattern.compile("/(?:intl-[a-z-]+/)?(track|album|playlist)/([a-zA-Z0-9]{22})/?")
               .matcher(path);
       if (!m.matches()) throw new IllegalArgumentException("Enlace de Spotify no admitido");
-      return spotify(m.group(1), m.group(2));
+      List<Track> tracks = spotify(m.group(1), m.group(2));
+      if (!tracks.isEmpty()) prefetch(tracks.getFirst()); // busca y prepara la primera ya
+      return tracks;
     }
     if (!Set.of("www.youtube.com", "youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be")
         .contains(host)) return List.of(file(uri.toASCIIString()));
@@ -109,15 +111,18 @@ final class Resolver implements AutoCloseable {
     String list = query(uri, "list");
     // Un enlace con list= carga la lista. Las mezclas automáticas (RD...) se tratan como vídeo.
     if (list.matches("[a-zA-Z0-9_-]{2,100}") && (!list.startsWith("RD") || id.isEmpty())) {
+      if (Track.ID.matcher(id).matches()) Media.preload(watch(id));
       List<Track> tracks = new ArrayList<>();
       for (YouTube.Hit hit : youtube.playlist(list, MAX)) tracks.add(track(hit));
+      if (!tracks.isEmpty() && !Track.ID.matcher(id).matches()) Media.preload(watch(tracks.getFirst().id()));
       if (!tracks.isEmpty() || id.isEmpty()) return tracks;
     }
     if (!Track.ID.matcher(id).matches()) throw new IllegalArgumentException("Enlace no válido");
+    // WaterMedia empieza a preparar el audio mientras se leen título y duración: quien pega el
+    // enlace suele ser el primero en oírlo.
+    Media.preload(watch(id));
     try {
-      Track track = track(youtube.video(id));
-      Media.preload(watch(id)); // quien pega el enlace suele ser el primero en oírlo
-      return List.of(track);
+      return List.of(track(youtube.video(id)));
     } catch (IllegalArgumentException e) {
       throw e;
     } catch (Exception e) {

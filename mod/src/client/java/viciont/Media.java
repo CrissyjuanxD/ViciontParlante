@@ -3,6 +3,8 @@ package viciont;
 import java.io.IOException;
 import java.net.URI;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
+import org.watermedia.api.player.ALEngine;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
 import org.watermedia.api.player.PlayerAPI;
@@ -35,7 +37,20 @@ final class Media {
 
   /** Reproductor solo de audio (sin vídeo) para la primera fuente del enlace. Hilo del cliente. */
   static MediaPlayer player(MRL mrl) throws IOException {
-    MediaPlayer player = PlayerAPI.player(mrl, () -> null, PlayerAPI::alEngine);
+    return player(mrl, engine -> {});
+  }
+
+  /** Igual, y entrega el motor de OpenAL para poder comprobar que de verdad está sonando. */
+  static MediaPlayer player(MRL mrl, Consumer<ALEngine> engine) throws IOException {
+    MediaPlayer player =
+        PlayerAPI.player(
+            mrl,
+            () -> null,
+            () -> {
+              ALEngine created = PlayerAPI.alEngine();
+              engine.accept(created);
+              return created;
+            });
     if (player == null) throw new IOException("WaterMedia no pudo abrir el audio");
     return player;
   }

@@ -375,6 +375,15 @@ final class PlayerScreen extends Screen {
     label(c, value + unit, 166, b, hot ? WHITE : color, 34);
   }
 
+  /** Estados normales en morado pastel; los fallos en rojo pastel. */
+  private static final int GOOD = 0xffd9c4ff, BAD = 0xffffa8a8;
+  private static final Set<String> FINE =
+      Set.of("Reproduciendo", "En pausa", "Listo", "En espera", "Fin de la lista", "Tu música", "Oyente");
+
+  private static boolean good(String status) {
+    return status == null || status.isEmpty() || status.endsWith("…") || FINE.contains(status);
+  }
+
   private String time(int seconds) {
     return "%d:%02d".formatted(seconds / 60, seconds % 60);
   }
@@ -387,10 +396,7 @@ final class PlayerScreen extends Screen {
     SpeakerPlayer speaker = speaker();
     String local = speaker != null && on("playing") ? speaker.status() : null;
     String status = notice != null ? notice : local != null ? local : str("status");
-    boolean problem =
-        !searching && status != null && !status.endsWith("…") && !status.equals(str("status"))
-            && !status.equals("Reproduciendo");
-    label(c, status, 82, 78, problem ? 0xffff8686 : LILAC, 117);
+    label(c, status, 82, 78, good(status) ? GOOD : BAD, 117);
     for (int i = 0; i < 16; i++) {
       int bars = on("playing") && speaker != null ? Math.round(4 * speaker.band(i)) : 0;
       for (int j = 0; j < 4; j++)

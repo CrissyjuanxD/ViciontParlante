@@ -6,6 +6,10 @@ import java.util.List;
 import java.util.UUID;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.util.math.Vec3d;
+import org.lwjgl.openal.AL10;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.watermedia.api.player.ALEngine;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
 
@@ -14,6 +18,9 @@ import org.watermedia.api.player.MediaPlayer;
  * pausar, adelantar o atrasar mueven el mismo reproductor, sin volver a cargar la canción.
  */
 final class SpeakerPlayer {
+  private static final Logger LOG = LoggerFactory.getLogger("ViciontParlante");
+  /** Segundos antes del final en los que se deja abierta, en pausa y en silencio, la siguiente canción. */
+  private static final long WARM_MS = 25_000;
   /** Último estado recibido del servidor. {@code position} se midió en {@code received}. */
   record Sync(
       int serial,
@@ -38,6 +45,8 @@ final class SpeakerPlayer {
   volatile Sync sync;
   private long seen;
   private Session session;
+  /** La siguiente canción de la cola, ya abierta y en pausa para que entre al instante. */
+  private Session upcoming;
   private int revision;
   private boolean dirty;
   private int failedSession = Integer.MIN_VALUE;
@@ -66,8 +75,33 @@ final class SpeakerPlayer {
     session = null;
     Sync s = sync;
     if (s == null || s.expected() >= s.track().seconds() * 1000L - 1000) return;
-    session = new Session(s.session(), s.track());
+    Session warm = upcoming;
+    upcoming = null;
+    if (warm != null && warm.track.equals(s.track()) && !warm.failed) {
+      // La canción ya estaba abierta: solo hay que dejar que siga al servidor.
+      warm.adopt(s.session());
+      session = warm;
+      return;
+    }
+    if (warm != null) warm.close();
+    session = new Session(s.session(), s.track(), false);
     session.load(0);
+  }
+
+  /** Abre la siguiente canción poco antes de que acabe la actual; la descarta si la cola cambia. */
+  private void warmNext() {
+    Sync s = sync;
+    Track next = s == null ? null : s.next();
+    if (upcoming != null && (next == null || !upcoming.track.equals(next) || upcoming.failed)) {
+      upcoming.close();
+      upcoming = null;
+    }
+    Session current = session;
+    if (next == null || upcoming != null || current == null || current.player == null || s.loading() || s.paused())
+      return;
+    if (next.equals(s.track()) || s.track().seconds() * 1000L - s.expected() > WARM_MS) return;
+    upcoming = new Session(-1, next, true);
+    upcoming.load(0);
   }
 
   /** Devuelve false cuando el servidor dejó de enviar este parlante. */
@@ -76,6 +110,8 @@ final class SpeakerPlayer {
       close();
       return false;
     }
+    warmNext();
+    if (upcoming != null) upcoming.tick();
     Session s = session;
     if (s == null) return true;
     if (s.failed) {
@@ -91,7 +127,9 @@ final class SpeakerPlayer {
 
   void close() {
     if (session != null) session.close();
+    if (upcoming != null) upcoming.close();
     session = null;
+    upcoming = null;
   }
 
   /** Volumen según la distancia: completo junto al parlante y nulo al llegar al radio. */
@@ -130,8 +168,10 @@ final class SpeakerPlayer {
 
   /** Una canción concreta en este parlante: sus enlaces posibles y el reproductor de WaterMedia. */
   private final class Session {
-    final int id;
+    int id;
     final Track track;
+    /** Abierta por adelantado: en pausa, sin volumen y sin seguir al servidor hasta que le toque. */
+    private boolean warm;
     volatile boolean failed, closed;
     volatile String status = "Cargando audio…";
     volatile String videoId = "";
@@ -140,12 +180,24 @@ final class SpeakerPlayer {
     private volatile Exception first;
     private int next;
     MediaPlayer player;
-    private boolean readySent;
+    private boolean readySent, played;
     private long createdAt;
+    private ALEngine engine;
+    // Vigilancia: el audio debe sonar y avanzar mientras el servidor dice que suena.
+    private long lastTime = -1, movedAt, silentSince, stalledSince, nudgedAt;
 
-    Session(int id, Track track) {
+    Session(int id, Track track, boolean warm) {
       this.id = id;
       this.track = track;
+      this.warm = warm;
+    }
+
+    void adopt(int id) {
+      this.id = id;
+      warm = false;
+      readySent = false;
+      createdAt = System.nanoTime();
+      dirty = true;
     }
 
     /** Busca en segundo plano el primer enlace que WaterMedia pueda resolver, desde {@code from}. */
@@ -203,8 +255,12 @@ final class SpeakerPlayer {
       if (ready != null && player == null) {
         pending = null;
         try {
-          player = Media.player(ready);
+          player = Media.player(ready, e -> engine = e);
           player.tolerance(300);
+          if (warm) {
+            player.volume(0);
+            player.startPaused();
+          }
           createdAt = System.nanoTime();
           readySent = false;
           dirty = true;
@@ -224,6 +280,7 @@ final class SpeakerPlayer {
         load(next);
         return;
       }
+      if (warm) return;
       player.volume(Math.round(gain() * Settings.volume() * 100));
       if (dirty || ++revision % 20 == 0) {
         dirty = false;
@@ -242,13 +299,59 @@ final class SpeakerPlayer {
         readySent = true;
         ParlanteClient.send("ready " + SpeakerPlayer.this.id + " " + this.id);
       }
-      if (!readySent && System.nanoTime() - createdAt > 60_000_000_000L) {
+      if (s.loading() && !readySent && System.nanoTime() - createdAt > 60_000_000_000L) {
         if (first == null) first = new java.util.concurrent.TimeoutException("tardó demasiado");
         release();
         load(next);
+        return;
       }
+      watch(s, now);
     }
 
+    /**
+     * Si el servidor dice que suena pero aquí no se oye (la fuente de OpenAL se quedó parada o el
+     * tiempo no avanza), hace lo mismo que pausar y reanudar a mano; si vuelve a pasar enseguida,
+     * reabre el audio en el mismo punto.
+     */
+    private void watch(Sync s, MediaPlayer.Status now) {
+      long t = System.nanoTime();
+      boolean shouldPlay = !s.loading() && !s.paused() && s.expected() < track.seconds() * 1000L - 3000;
+      if (now == MediaPlayer.Status.PLAYING) played = true;
+      if (!shouldPlay || now != MediaPlayer.Status.PLAYING) {
+        silentSince = 0;
+        lastTime = -1;
+      } else {
+        long time = player.time();
+        if (time != lastTime) {
+          if (lastTime < 0 || time > lastTime) movedAt = t;
+          lastTime = time;
+        }
+        boolean frozen = t - movedAt > 2_000_000_000L;
+        boolean silent = engine != null && sourceStopped(engine);
+        silentSince = !(frozen || silent) ? 0 : silentSince == 0 ? t : silentSince;
+      }
+      // Lleva demasiado tiempo cargando a mitad de canción (la conexión se quedó colgada).
+      boolean waiting = shouldPlay && played && now != MediaPlayer.Status.PLAYING && now != MediaPlayer.Status.PAUSED;
+      stalledSince = !waiting ? 0 : stalledSince == 0 ? t : stalledSince;
+
+      boolean silentTooLong = silentSince != 0 && t - silentSince > 1_500_000_000L;
+      boolean stalledTooLong = stalledSince != 0 && t - stalledSince > 12_000_000_000L;
+      if (!silentTooLong && !stalledTooLong) return;
+      silentSince = 0;
+      stalledSince = 0;
+      if (silentTooLong && t - nudgedAt > 20_000_000_000L) {
+        nudgedAt = t;
+        LOG.info("El audio de {} dejó de sonar: se reanuda", track.title());
+        player.pause(); // el seguimiento del servidor lo reanuda en el siguiente paso
+        return;
+      }
+      LOG.info("El audio de {} sigue sin sonar: se vuelve a abrir", track.title());
+      nudgedAt = 0;
+      played = false;
+      release();
+      status = "Reconectando audio…";
+      load(Math.max(0, next - 1));
+    }
     private void release() {
       if (player != null) player.release();
       player = null;
@@ -257,6 +360,16 @@ final class SpeakerPlayer {
     void close() {
       closed = true;
       release();
+    }
+  }
+
+  /** La fuente de OpenAL del reproductor no está sonando. Se consulta desde el hilo del juego. */
+  private static boolean sourceStopped(ALEngine engine) {
+    try {
+      int source = engine.source();
+      return source != 0 && AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING;
+    } catch (RuntimeException | LinkageError e) {
+      return false;
     }
   }
 
