@@ -21,12 +21,18 @@ import java.util.function.LongSupplier;
 final class Feed implements AutoCloseable {
   record Chunk(long timecode, byte[] data) {}
 
+  /** Convierte una opción (por ejemplo un resultado de búsqueda) en la pista que se reproduce. */
+  interface Prepare {
+    AudioTrack apply(AudioTrack option) throws Exception;
+  }
+
   static final int BYTES_PER_MS = Resolver.RATE * 2 / 1000;
   private static final byte[] ZEROS = new byte[BYTES_PER_MS * 100];
   /** Lo que se decodifica antes de empezar: Minecraft pide cuatro segundos de golpe. */
   private static final long START_BUFFER = 4300;
 
   private final AudioPlayerManager manager;
+  private final Prepare prepare;
   private final LongSupplier clock;
   final ArrayBlockingQueue<Chunk> queue = new ArrayBlockingQueue<>(450);
   private volatile AudioPlayer player;
@@ -37,7 +43,12 @@ final class Feed implements AutoCloseable {
   volatile String videoId = "";
 
   Feed(AudioPlayerManager manager, LongSupplier clock) {
+    this(manager, t -> t, clock);
+  }
+
+  Feed(AudioPlayerManager manager, Prepare prepare, LongSupplier clock) {
     this.manager = manager;
+    this.prepare = prepare;
     this.clock = clock;
   }
 
@@ -49,8 +60,11 @@ final class Feed implements AutoCloseable {
     for (AudioTrack option : options) {
       if (closed) throw new CancellationException();
       try {
-        start(option, seconds * 1000L);
-        videoId = option.getIdentifier();
+        AudioTrack ready = prepare.apply(option);
+        if (closed) throw new CancellationException();
+        start(ready, seconds * 1000L);
+        String id = ready.getUserData() instanceof String s ? s : option.getIdentifier();
+        videoId = Track.ID.matcher(id).matches() ? id : "";
         return;
       } catch (CancellationException e) {
         throw e;

@@ -59,7 +59,7 @@ final class PlayerScreen extends Screen {
             new TextFieldWidget(textRenderer, x + 17, y + 30, 226, 12, Text.literal("Enlace")));
     field.setDrawsBackground(false);
     field.setMaxLength(800);
-    field.setPlaceholder(Text.literal("Pega un enlace de YouTube o Spotify"));
+    field.setPlaceholder(Text.literal("Pega un enlace de YouTube, Spotify o MP3"));
     field.setText(url);
     field.setEditable(on("edit"));
     setInitialFocus(field);

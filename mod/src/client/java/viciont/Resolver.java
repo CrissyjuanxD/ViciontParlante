@@ -2,7 +2,9 @@ package viciont;
 
 import com.google.gson.*;
 import com.sedmelluq.discord.lavaplayer.format.Pcm16AudioDataFormat;
+import com.sedmelluq.discord.lavaplayer.container.MediaContainerRegistry;
 import com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager;
+import com.sedmelluq.discord.lavaplayer.source.http.HttpAudioSourceManager;
 import com.sedmelluq.discord.lavaplayer.track.*;
 import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import java.io.IOException;
@@ -16,8 +18,9 @@ import java.util.concurrent.*;
 import java.util.regex.*;
 
 /**
- * Convierte enlaces en canciones y canciones en pistas de YouTube. Se ejecuta en el PC de cada
- * jugador, con su propia conexión, y solo habla con YouTube y Spotify.
+ * Convierte enlaces en canciones y canciones en pistas reproducibles. Se ejecuta en el PC de cada
+ * jugador, con su propia conexión. El audio de YouTube se obtiene con WaterMedia (si está) o con
+ * yt-dlp; los archivos de audio directos (MP3, OGG…) se leen tal cual.
  */
 final class Resolver implements AutoCloseable {
   static final int RATE = 48000;
@@ -25,6 +28,7 @@ final class Resolver implements AutoCloseable {
   private static Resolver instance;
 
   final DefaultAudioPlayerManager manager = new DefaultAudioPlayerManager();
+  private final YoutubeAudioSourceManager youtube = new YoutubeAudioSourceManager();
   final ExecutorService workers =
       Executors.newFixedThreadPool(
           4, r -> Thread.ofPlatform().daemon().name("ViciontParlante-carga").unstarted(r));
@@ -33,6 +37,16 @@ final class Resolver implements AutoCloseable {
           .connectTimeout(Duration.ofSeconds(7))
           .followRedirects(HttpClient.Redirect.NORMAL)
           .build();
+  final YtDlp ytdlp = new YtDlp(http);
+  /** Enlaces de audio de YouTube ya resueltos, hasta que caducan (unas horas). */
+  private final Map<String, YtDlp.Stream> streams =
+      Collections.synchronizedMap(
+          new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, YtDlp.Stream> eldest) {
+              return size() > 64;
+            }
+          });
   private final Map<String, List<AudioTrack>> cache =
       Collections.synchronizedMap(
           new LinkedHashMap<>(64, 0.75f, true) {
@@ -58,7 +72,6 @@ final class Resolver implements AutoCloseable {
     manager.setUseSeekGhosting(false);
     manager.setFrameBufferDuration(2000); // el búfer principal es la cola de Feed
     manager.setPlayerCleanupThreshold(TimeUnit.MINUTES.toMillis(2));
-    var youtube = new YoutubeAudioSourceManager();
     youtube.setPlaylistPageCount(1);
     youtube
         .getHttpInterfaceManager()
@@ -69,8 +82,18 @@ final class Resolver implements AutoCloseable {
                     .setConnectionRequestTimeout(8000)
                     .setSocketTimeout(15000)
                     .build());
-    // Solo YouTube: nunca se cargan URLs arbitrarias ni archivos locales.
+    // YouTube (búsquedas y datos) y HTTPS (audio de YouTube y archivos directos). Nunca archivos
+    // locales: los enlaces directos pasan antes por Track.safeUrl.
     manager.registerSourceManager(youtube);
+    var direct = new HttpAudioSourceManager(MediaContainerRegistry.DEFAULT_REGISTRY);
+    direct.configureRequests(
+        config ->
+            org.apache.http.client.config.RequestConfig.copy(config)
+                .setConnectTimeout(8000)
+                .setConnectionRequestTimeout(8000)
+                .setSocketTimeout(15000)
+                .build());
+    manager.registerSourceManager(direct);
   }
 
   @Override
@@ -124,7 +147,7 @@ final class Resolver implements AutoCloseable {
       return spotify(m.group(1), m.group(2));
     }
     if (!Set.of("www.youtube.com", "youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be")
-        .contains(host)) throw new IllegalArgumentException("Usa un enlace de YouTube o Spotify");
+        .contains(host)) return List.of(file(uri.toASCIIString()));
     String id =
         host.equals("youtu.be")
             ? path.replaceFirst("^/", "")
@@ -140,6 +163,35 @@ final class Resolver implements AutoCloseable {
     }
     if (!Track.ID.matcher(id).matches()) throw new IllegalArgumentException("Enlace no válido");
     return List.of(video(id));
+  }
+
+  /** Un archivo de audio directo (MP3, OGG, M4A, FLAC, WAV…) en un enlace HTTPS público. */
+  private Track file(String link) throws Exception {
+    String url = Track.safeUrl(link);
+    if (url.isEmpty())
+      throw new IllegalArgumentException("Usa YouTube, Spotify o un enlace HTTPS a un audio");
+    List<AudioTrack> found;
+    try {
+      found = items(url);
+    } catch (Exception e) {
+      throw new IllegalArgumentException("No es un archivo de audio compatible");
+    }
+    if (found.isEmpty()) throw new IllegalArgumentException("No es un archivo de audio compatible");
+    AudioTrack t = found.getFirst();
+    if (t.getInfo().isStream || seconds(t) <= 0)
+      throw new IllegalArgumentException("Solo archivos de audio, no radios");
+    String title = Objects.toString(t.getInfo().title, "");
+    if (title.isBlank() || title.equals("Unknown title")) {
+      String path = URI.create(url).getPath();
+      title = URLDecoder.decode(path.substring(path.lastIndexOf('/') + 1), StandardCharsets.UTF_8)
+          .replaceFirst("\\.[A-Za-z0-9]{2,5}$", "");
+      if (title.isBlank()) title = URI.create(url).getHost();
+    }
+    String artist = Objects.toString(t.getInfo().author, "");
+    if (artist.equals("Unknown artist")) artist = "";
+    if (artist.isBlank()) artist = URI.create(url).getHost();
+    cache.put("u:" + url, List.of(t));
+    return new Track("", title, artist, seconds(t), "", url);
   }
 
   /** Datos de un vídeo. Si YouTube bloquea la ficha, se buscan por título con su oEmbed. */
@@ -303,7 +355,53 @@ final class Resolver implements AutoCloseable {
 
   // ---------------------------------------------------------------- reproducción
 
-  /** El vídeo exacto de la cola. Lanza una excepción si YouTube no lo entrega. */
+  /**
+   * Audio del vídeo listo para reproducir: primero WaterMedia, después yt-dlp y, como último
+   * recurso, el lector de YouTube integrado (que YouTube bloquea casi siempre desde 2026).
+   */
+  AudioTrack stream(String id) throws Exception {
+    YtDlp.Stream link = streams.get(id);
+    Exception failure = null;
+    if (link == null || link.expires() < System.currentTimeMillis()) {
+      link = WaterMediaBridge.audio(id);
+      if (link == null) {
+        try {
+          link = ytdlp.audio(id);
+        } catch (Exception e) {
+          failure = e;
+        }
+      }
+      if (link != null) streams.put(id, link);
+    }
+    if (link != null) {
+      try {
+        List<AudioTrack> found = items(link.url());
+        if (!found.isEmpty()) {
+          AudioTrack track = found.getFirst();
+          track.setUserData(id);
+          return track;
+        }
+      } catch (Exception e) {
+        streams.remove(id);
+        failure = e;
+      }
+    }
+    try {
+      return direct(id);
+    } catch (Exception e) {
+      if (failure != null) e.addSuppressed(failure);
+      throw e;
+    }
+  }
+
+  /** Lo que de verdad se reproduce: las pistas de YouTube pasan por {@link #stream}. */
+  AudioTrack prepare(AudioTrack option) throws Exception {
+    if (option.getSourceManager() instanceof YoutubeAudioSourceManager)
+      return stream(option.getIdentifier());
+    return option;
+  }
+
+  /** El vídeo exacto de la cola con el lector integrado. Lanza una excepción si YouTube no lo entrega. */
   AudioTrack direct(String id) throws Exception {
     List<AudioTrack> cached = cache.get("v:" + id);
     if (cached != null) return cached.getFirst();
@@ -365,8 +463,12 @@ final class Resolver implements AutoCloseable {
 
   /** Lista ordenada de pistas a intentar para una canción. */
   List<AudioTrack> candidates(Track track) throws Exception {
+    if (!track.url().isEmpty()) {
+      List<AudioTrack> cached = cache.get("u:" + track.url());
+      return cached != null ? cached : items(track.url());
+    }
     if (track.id().isEmpty()) return search(track);
-    return List.of(direct(track.id()));
+    return List.of(stream(track.id()));
   }
 
   void prefetch(Track track) {
@@ -407,8 +509,10 @@ final class Resolver implements AutoCloseable {
     if (text.contains("age") && text.contains("restrict")) return "Restringido por edad";
     if (text.contains("429")) return "YouTube limita las peticiones";
     if (text.contains("unknownhost") || text.contains("connectexception") || text.contains("no route"))
-      return "Sin conexión con YouTube";
-    if (text.contains("timed out") || text.contains("timeout")) return "Tiempo agotado";
+      return "Sin conexión";
+    if (text.contains("timed out") || text.contains("timeout") || text.contains("tardó demasiado"))
+      return "Tiempo agotado";
+    if (text.contains("no compatible")) return "Sistema no compatible";
     if (text.contains("unsatisfiedlink") || text.contains("native library"))
       return "Falta el decodificador de audio";
     if (text.contains("spotify")) return "Spotify no respondió";

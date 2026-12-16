@@ -156,7 +156,8 @@ final class SpeakerPlayer {
     Session(int serial, Track track) {
       this.serial = serial;
       this.track = track;
-      feed = new Feed(Resolver.get().manager, () -> expectedFor(serial));
+      Resolver resolver = Resolver.get();
+      feed = new Feed(resolver.manager, resolver::prepare, () -> expectedFor(serial));
     }
 
     void start() {

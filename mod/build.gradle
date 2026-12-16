@@ -68,6 +68,8 @@ dependencies {
 		"org.mozilla:rhino:1.7.15",
 		"org.mozilla:rhino-engine:1.7.15",
 		"com.grack:nanojson:1.7",
+		// Para descomprimir rustypipe-botguard (.tar.xz) en Linux y macOS.
+		"org.tukaani:xz:1.10",
 	].each { dep ->
 		implementation(dep) { transitive = false }
 		include(dep)
