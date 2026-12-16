@@ -22,6 +22,10 @@ final class Resolver implements AutoCloseable {
   final ExecutorService workers =
       Executors.newFixedThreadPool(
           4, r -> Thread.ofPlatform().daemon().name("ViciontParlante-carga").unstarted(r));
+  /** Esperas a WaterMedia, aparte: una canción atascada nunca deja en cola a las demás. */
+  final ExecutorService audio =
+      Executors.newCachedThreadPool(
+          r -> Thread.ofPlatform().daemon().name("ViciontParlante-audio").unstarted(r));
   private final HttpClient http =
       HttpClient.newBuilder()
           .connectTimeout(Duration.ofSeconds(7))
@@ -51,6 +55,7 @@ final class Resolver implements AutoCloseable {
   @Override
   public void close() {
     workers.shutdownNow();
+    audio.shutdownNow();
     http.shutdownNow();
   }
 

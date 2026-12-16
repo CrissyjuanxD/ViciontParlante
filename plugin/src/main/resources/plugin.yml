@@ -8,6 +8,7 @@ permissions:
   viciontparlante.admin:
     default: op
 commands:
-  parlanteestado:
-    description: Muestra los parlantes activos y los jugadores con el mod
+  viciontparlante:
+    description: Administración de ViciontParlante (estado, reload, detener)
+    usage: /viciontparlante <ayuda|estado|reload|detener>
     permission: viciontparlante.admin

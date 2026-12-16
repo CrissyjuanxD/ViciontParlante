@@ -180,7 +180,7 @@ final class SpeakerPlayer {
     private volatile Exception first;
     private int next;
     MediaPlayer player;
-    private boolean readySent, played;
+    private boolean readySent, played, opened, retried;
     private long createdAt;
     private ALEngine engine;
     // Vigilancia: el audio debe sonar y avanzar mientras el servidor dice que suena.
@@ -202,14 +202,19 @@ final class SpeakerPlayer {
 
     /** Busca en segundo plano el primer enlace que WaterMedia pueda resolver, desde {@code from}. */
     void load(int from) {
+      load(from, false);
+    }
+
+    /** {@code fresh}: pide a WaterMedia enlaces nuevos para la primera opción (los anteriores fallaron). */
+    void load(int from, boolean fresh) {
       Resolver resolver = Resolver.get();
-      resolver.workers.execute(
+      resolver.audio.execute(
           () -> {
             try {
               if (options.isEmpty()) options = resolver.candidates(track);
               for (int i = from; i < options.size() && !closed; i++) {
                 try {
-                  MRL mrl = Media.resolve(options.get(i), 90_000);
+                  MRL mrl = Media.resolve(options.get(i), 25_000, fresh && i == from, () -> closed);
                   next = i + 1;
                   videoId = idOf(options.get(i));
                   pending = mrl;
@@ -218,6 +223,7 @@ final class SpeakerPlayer {
                   return;
                 } catch (Exception e) {
                   if (first == null) first = e;
+                  LOG.info("No se pudo preparar {} ({}): {}", track.title(), options.get(i), Resolver.describe(e));
                 }
               }
               if (closed) return;
@@ -263,6 +269,7 @@ final class SpeakerPlayer {
           }
           createdAt = System.nanoTime();
           readySent = false;
+          opened = false;
           dirty = true;
         } catch (Exception e) {
           if (first == null) first = e;
@@ -276,11 +283,27 @@ final class SpeakerPlayer {
         Throwable cause = player.exception();
         if (first == null) first = cause instanceof Exception e ? e : new RuntimeException(cause);
         release();
-        status = "Probando otra fuente…";
-        load(next);
+        LOG.info("Error de audio en {}: {}", track.title(), Resolver.describe(first));
+        if (!retried) {
+          retried = true;
+          status = "Reintentando…";
+          load(Math.max(0, next - 1), true);
+        } else {
+          retried = false;
+          status = "Probando otra fuente…";
+          load(next);
+        }
         return;
       }
-      if (warm) return;
+      if (warm) {
+        // Una canción preparada que no abre no ocupa memoria: se descarta y se cargará al llegar.
+        if (!opened && player.status() == MediaPlayer.Status.PAUSED) opened = true;
+        if (!opened && System.nanoTime() - createdAt > 12_000_000_000L) {
+          release();
+          failed = true;
+        }
+        return;
+      }
       player.volume(Math.round(gain() * Settings.volume() * 100));
       if (dirty || ++revision % 20 == 0) {
         dirty = false;
@@ -299,10 +322,25 @@ final class SpeakerPlayer {
         readySent = true;
         ParlanteClient.send("ready " + SpeakerPlayer.this.id + " " + this.id);
       }
-      if (s.loading() && !readySent && System.nanoTime() - createdAt > 60_000_000_000L) {
+      if (!opened && (now == MediaPlayer.Status.PLAYING || now == MediaPlayer.Status.PAUSED)) {
+        opened = true;
+        retried = false;
+      }
+      // El audio no termina de abrir (pase lo que pase en el servidor): primero se piden enlaces
+      // nuevos para el mismo vídeo y después se prueba la siguiente opción.
+      if (!opened && System.nanoTime() - createdAt > 12_000_000_000L) {
         if (first == null) first = new java.util.concurrent.TimeoutException("tardó demasiado");
+        LOG.info("{} no termina de cargar ({}), se reintenta", track.title(), now);
         release();
-        load(next);
+        if (!retried) {
+          retried = true;
+          status = "Reintentando…";
+          load(Math.max(0, next - 1), true);
+        } else {
+          retried = false;
+          status = "Probando otra fuente…";
+          load(next);
+        }
         return;
       }
       watch(s, now);
@@ -350,7 +388,7 @@ final class SpeakerPlayer {
       played = false;
       release();
       status = "Reconectando audio…";
-      load(Math.max(0, next - 1));
+      load(Math.max(0, next - 1), true);
     }
     private void release() {
       if (player != null) player.release();

@@ -19,7 +19,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
   static final int PROTOCOL = 4;
-  static final String MOD = "ViciontParlante-Fabric-2.3.0.jar";
+  static final String MOD = "ViciontParlante-Fabric-2.3.1.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
@@ -53,13 +53,15 @@ public final class Parlante extends JavaPlugin implements Listener {
   @Override
   public void onEnable() {
     saveDefaultConfig();
-    maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
-    limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
-    defaultRadius = Math.clamp(getConfig().getInt("radio", 15), 3, maxRadius);
-    defaultVolume = Math.clamp(getConfig().getInt("volumen", 75), 0, 100);
-    getCommand("parlanteestado").setExecutor((sender, command, label, args) -> {
-      status(sender);
+    loadSettings();
+    var command = getCommand("viciontparlante");
+    command.setExecutor((sender, cmd, label, args) -> {
+      admin(sender, label, args);
       return true;
+    });
+    command.setTabCompleter((sender, cmd, label, args) -> {
+      if (args.length != 1) return List.of();
+      return SUBCOMMANDS.stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
     });
     Bukkit.getPluginManager().registerEvents(this, this);
     Bukkit.getMessenger().registerOutgoingPluginChannel(this, CHANNEL);
@@ -90,6 +92,57 @@ public final class Parlante extends JavaPlugin implements Listener {
     }
     speakers.clear();
     views.clear();
+  }
+
+  private static final List<String> SUBCOMMANDS = List.of("ayuda", "estado", "reload", "detener");
+
+  /** Lee config.yml. Al recargar, los parlantes que ya existen se ajustan al nuevo radio máximo. */
+  private void loadSettings() {
+    maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
+    limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
+    defaultRadius = Math.clamp(getConfig().getInt("radio", 15), 3, maxRadius);
+    defaultVolume = Math.clamp(getConfig().getInt("volumen", 75), 0, 100);
+    for (Speaker s : speakers.values()) {
+      if (s.radius > maxRadius) {
+        s.radius = maxRadius;
+        s.dirty = true;
+      }
+    }
+  }
+
+  /** /viciontparlante <ayuda|estado|reload|detener> */
+  private void admin(org.bukkit.command.CommandSender sender, String label, String[] args) {
+    String sub = args.length == 0 ? "ayuda" : args[0].toLowerCase(Locale.ROOT);
+    switch (sub) {
+      case "estado" -> status(sender);
+      case "reload", "recargar" -> {
+        saveDefaultConfig();
+        reloadConfig();
+        loadSettings();
+        for (Speaker s : speakers.values()) refresh(s);
+        sender.sendMessage("§dViciontParlante §7· config.yml recargado: radio " + defaultRadius
+            + " (máx. " + maxRadius + "), volumen " + defaultVolume + "%, máximo "
+            + limit + " parlantes activos.");
+      }
+      case "detener", "stop" -> {
+        long now = System.currentTimeMillis();
+        int stopped = 0;
+        for (Speaker s : speakers.values()) {
+          if (!s.active) continue;
+          s.halt("En espera");
+          sync(s, now);
+          refresh(s);
+          stopped++;
+        }
+        sender.sendMessage("§dViciontParlante §7· parlantes detenidos: §f" + stopped);
+      }
+      default -> {
+        sender.sendMessage("§dViciontParlante " + getPluginMeta().getVersion() + " §7· comandos:");
+        sender.sendMessage("§f/" + label + " estado §7· jugadores con el mod y parlantes activos");
+        sender.sendMessage("§f/" + label + " reload §7· vuelve a leer config.yml sin reiniciar");
+        sender.sendMessage("§f/" + label + " detener §7· para todos los parlantes que suenan");
+      }
+    }
   }
 
   private void status(org.bukkit.command.CommandSender sender) {

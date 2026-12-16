@@ -18,10 +18,23 @@ final class Media {
 
   /** Enlace ya resuelto por WaterMedia (lo guarda en caché unas horas). Bloquea hasta que termina. */
   static MRL resolve(URI uri, long timeoutMs) throws Exception {
+    return resolve(uri, timeoutMs, false, () -> false);
+  }
+
+  /**
+   * Igual, pero {@code fresh} pide a WaterMedia enlaces nuevos (los de YouTube caducan o dejan de
+   * responder) y {@code cancelled} corta la espera en cuanto la canción ya no hace falta.
+   */
+  static MRL resolve(URI uri, long timeoutMs, boolean fresh, java.util.function.BooleanSupplier cancelled)
+      throws Exception {
     MRL mrl = PlayerAPI.mrl(uri);
-    if (mrl.status().regenerable()) mrl = mrl.reload();
-    if (!mrl.await(timeoutMs)) throw new TimeoutException("WaterMedia tardó demasiado");
-    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+    if (fresh || mrl.status().regenerable()) mrl = mrl.reload();
+    long until = System.nanoTime() + timeoutMs * 1_000_000L;
+    while (!mrl.await(250)) {
+      if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted())
+        throw new InterruptedException();
+      if (System.nanoTime() > until) throw new TimeoutException("WaterMedia tardó demasiado");
+    }
     if (!mrl.status().loaded() || mrl.sourceCount() == 0) {
       Throwable cause = mrl.exception();
       if (cause instanceof Exception e) throw e;
