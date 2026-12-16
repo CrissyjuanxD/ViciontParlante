@@ -19,7 +19,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
   static final int PROTOCOL = 3;
-  static final String MOD = "ViciontParlante-Fabric-2.1.0.jar";
+  static final String MOD = "ViciontParlante-Fabric-2.1.1.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();

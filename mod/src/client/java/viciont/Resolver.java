@@ -19,8 +19,8 @@ import java.util.regex.*;
 
 /**
  * Convierte enlaces en canciones y canciones en pistas reproducibles. Se ejecuta en el PC de cada
- * jugador, con su propia conexión. El audio de YouTube se obtiene con WaterMedia (si está) o con
- * yt-dlp; los archivos de audio directos (MP3, OGG…) se leen tal cual.
+ * jugador, con su propia conexión. El enlace del audio de YouTube lo da WaterMedia; los archivos
+ * de audio directos (MP3, OGG…) se leen tal cual.
  */
 final class Resolver implements AutoCloseable {
   static final int RATE = 48000;
@@ -37,16 +37,16 @@ final class Resolver implements AutoCloseable {
           .connectTimeout(Duration.ofSeconds(7))
           .followRedirects(HttpClient.Redirect.NORMAL)
           .build();
-  final YtDlp ytdlp = new YtDlp(http);
   /** Enlaces de audio de YouTube ya resueltos, hasta que caducan (unas horas). */
-  private final Map<String, YtDlp.Stream> streams =
+  private final Map<String, WaterMediaBridge.Audio> streams =
       Collections.synchronizedMap(
           new LinkedHashMap<>(16, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<String, YtDlp.Stream> eldest) {
+            protected boolean removeEldestEntry(Map.Entry<String, WaterMediaBridge.Audio> eldest) {
               return size() > 64;
             }
           });
+  private volatile String googleAgent;
   private final Map<String, List<AudioTrack>> cache =
       Collections.synchronizedMap(
           new LinkedHashMap<>(64, 0.75f, true) {
@@ -93,6 +93,17 @@ final class Resolver implements AutoCloseable {
                 .setConnectionRequestTimeout(8000)
                 .setSocketTimeout(15000)
                 .build());
+    // googlevideo.com exige el mismo User-Agent con el que WaterMedia obtuvo el enlace.
+    direct.configureBuilder(
+        builder ->
+            builder.addInterceptorFirst(
+                (org.apache.http.HttpRequestInterceptor)
+                    (request, context) -> {
+                      String agent = googleAgent;
+                      var host = org.apache.http.client.protocol.HttpClientContext.adapt(context).getTargetHost();
+                      if (agent != null && host != null && host.getHostName().endsWith(".googlevideo.com"))
+                        request.setHeader("User-Agent", agent);
+                    }));
     manager.registerSourceManager(direct);
   }
 
@@ -356,41 +367,37 @@ final class Resolver implements AutoCloseable {
   // ---------------------------------------------------------------- reproducción
 
   /**
-   * Audio del vídeo listo para reproducir: primero WaterMedia, después yt-dlp y, como último
-   * recurso, el lector de YouTube integrado (que YouTube bloquea casi siempre desde 2026).
+   * Audio del vídeo listo para reproducir: el enlace lo da WaterMedia y, como último recurso, se
+   * prueba el lector de YouTube integrado (que YouTube bloquea casi siempre desde 2026).
    */
   AudioTrack stream(String id) throws Exception {
-    YtDlp.Stream link = streams.get(id);
-    Exception failure = null;
-    if (link == null || link.expires() < System.currentTimeMillis()) {
-      link = WaterMediaBridge.audio(id);
-      if (link == null) {
-        try {
-          link = ytdlp.audio(id);
-        } catch (Exception e) {
-          failure = e;
-        }
+    Exception failure;
+    try {
+      WaterMediaBridge.Audio link = streams.get(id);
+      if (link == null || link.expires() < System.currentTimeMillis()) {
+        link = WaterMediaBridge.audio(id);
+        streams.put(id, link);
       }
-      if (link != null) streams.put(id, link);
-    }
-    if (link != null) {
+      if (link.agent() != null) googleAgent = link.agent();
       try {
         List<AudioTrack> found = items(link.url());
-        if (!found.isEmpty()) {
-          AudioTrack track = found.getFirst();
-          track.setUserData(id);
-          return track;
-        }
+        if (found.isEmpty()) throw new IOException("Vídeo sin audio disponible");
+        AudioTrack track = found.getFirst();
+        track.setUserData(id);
+        return track;
       } catch (Exception e) {
         streams.remove(id);
-        failure = e;
+        throw e;
       }
+    } catch (Exception e) {
+      failure = e;
     }
     try {
       return direct(id);
     } catch (Exception e) {
-      if (failure != null) e.addSuppressed(failure);
-      throw e;
+      // El motivo que importa es el de WaterMedia, no el del lector integrado.
+      failure.addSuppressed(e);
+      throw failure;
     }
   }
 
@@ -504,15 +511,16 @@ final class Resolver implements AutoCloseable {
     StringBuilder all = new StringBuilder();
     collect(e, all, 0);
     String text = all.toString().toLowerCase(Locale.ROOT);
+    if (text.contains("instala watermedia")) return "Instala WaterMedia";
     if (text.contains("requires login") || text.contains("sign in") || text.contains("not a bot"))
       return "Bloqueo de YouTube";
-    if (text.contains("age") && text.contains("restrict")) return "Restringido por edad";
+    if ((text.contains("age") && text.contains("restrict")) || text.contains("mature"))
+      return "Restringido por edad";
     if (text.contains("429")) return "YouTube limita las peticiones";
     if (text.contains("unknownhost") || text.contains("connectexception") || text.contains("no route"))
       return "Sin conexión";
-    if (text.contains("timed out") || text.contains("timeout") || text.contains("tardó demasiado"))
+    if (text.contains("timed out") || text.contains("timeout"))
       return "Tiempo agotado";
-    if (text.contains("no compatible")) return "Sistema no compatible";
     if (text.contains("unsatisfiedlink") || text.contains("native library"))
       return "Falta el decodificador de audio";
     if (text.contains("spotify")) return "Spotify no respondió";

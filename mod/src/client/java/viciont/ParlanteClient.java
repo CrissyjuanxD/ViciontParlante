@@ -6,7 +6,6 @@ import com.google.gson.JsonParser;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import net.fabricmc.api.ClientModInitializer;
-import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.*;
@@ -73,7 +72,6 @@ public final class ParlanteClient implements ClientModInitializer {
 
   @Override
   public void onInitializeClient() {
-    YtDlp.home = FabricLoader.getInstance().getGameDir().resolve("viciontparlante");
     PayloadTypeRegistry.playS2C().register(Message.ID, Message.CODEC);
     PayloadTypeRegistry.playC2S().register(Message.ID, Message.CODEC);
     ClientTickEvents.END_CLIENT_TICK.register(
