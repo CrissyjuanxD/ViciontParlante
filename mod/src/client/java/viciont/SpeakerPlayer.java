@@ -1,28 +1,24 @@
 package viciont;
 
-import com.sedmelluq.discord.lavaplayer.track.AudioTrack;
-import java.nio.ByteBuffer;
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
-import javax.sound.sampled.AudioFormat;
 import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.sound.AudioStream;
-import net.minecraft.client.sound.MovingSoundInstance;
-import net.minecraft.client.sound.SoundInstance;
-import net.minecraft.client.sound.SoundLoader;
-import net.minecraft.sound.SoundCategory;
-import net.minecraft.sound.SoundEvent;
-import net.minecraft.util.Identifier;
 import net.minecraft.util.math.Vec3d;
-import org.lwjgl.BufferUtils;
+import org.watermedia.api.player.MRL;
+import org.watermedia.api.player.MediaPlayer;
 
-/** Un parlante que este cliente oye: sigue la línea de tiempo del servidor y lo reproduce en 3D. */
+/**
+ * Un parlante que este cliente oye. WaterMedia reproduce el audio y sigue el reloj del servidor:
+ * pausar, adelantar o atrasar mueven el mismo reproductor, sin volver a cargar la canción.
+ */
 final class SpeakerPlayer {
   /** Último estado recibido del servidor. {@code position} se midió en {@code received}. */
   record Sync(
       int serial,
+      int session,
+      boolean loading,
       Track track,
       Track next,
       long position,
@@ -34,7 +30,7 @@ final class SpeakerPlayer {
       int radius,
       int volume) {
     long expected() {
-      return paused ? position : position + (System.nanoTime() - received) / 1_000_000L;
+      return paused || loading ? position : position + (System.nanoTime() - received) / 1_000_000L;
     }
   }
 
@@ -42,27 +38,25 @@ final class SpeakerPlayer {
   volatile Sync sync;
   private long seen;
   private Session session;
-  private int failedSerial = Integer.MIN_VALUE, restarts;
+  private int revision;
+  private boolean dirty;
+  private int failedSession = Integer.MIN_VALUE;
   private String failure = "";
 
   SpeakerPlayer(UUID id) {
     this.id = id;
   }
 
-  long expectedFor(int serial) {
-    Sync s = sync;
-    return s == null || s.serial() != serial ? Long.MIN_VALUE : s.expected();
-  }
-
   void accept(Sync next) {
     Sync old = sync;
     sync = next;
     seen = System.nanoTime();
-    if (old == null || old.serial() != next.serial() || !old.track().equals(next.track())) {
-      restarts = 0;
-      failedSerial = Integer.MIN_VALUE;
+    dirty = true;
+    boolean other = old == null || old.session() != next.session() || !old.track().equals(next.track());
+    if (other) {
+      failedSession = Integer.MIN_VALUE;
       restart();
-    } else if (session == null && failedSerial != next.serial()) restart();
+    } else if (session == null && failedSession != next.session()) restart();
     if (next.next() != null && (old == null || !next.next().equals(old.next())))
       Resolver.get().prefetch(next.next());
   }
@@ -71,9 +65,9 @@ final class SpeakerPlayer {
     if (session != null) session.close();
     session = null;
     Sync s = sync;
-    if (s == null || s.paused() || s.expected() >= s.track().seconds() * 1000L - 1000) return;
-    session = new Session(s.serial(), s.track());
-    session.start();
+    if (s == null || s.expected() >= s.track().seconds() * 1000L - 1000) return;
+    session = new Session(s.session(), s.track());
+    session.load(0);
   }
 
   /** Devuelve false cuando el servidor dejó de enviar este parlante. */
@@ -86,25 +80,12 @@ final class SpeakerPlayer {
     if (s == null) return true;
     if (s.failed) {
       failure = s.status;
-      failedSerial = s.serial;
+      failedSession = s.id;
       s.close();
       session = null;
-    } else if (s.ready && s.sound == null) {
-      s.play(client);
-    } else if (s.sound != null) {
-      long age = System.nanoTime() - s.started;
-      boolean lost = age > 2_000_000_000L && !client.getSoundManager().isPlaying(s.sound);
-      boolean starving = s.feed.underrunMillis() > 1500;
-      if (lost || starving) {
-        if (++restarts <= 3) restart();
-        else {
-          failure = lost ? "Sin salida de audio" : "Conexión lenta";
-          failedSerial = s.serial;
-          s.close();
-          session = null;
-        }
-      }
+      return true;
     }
+    s.tick();
     return true;
   }
 
@@ -129,176 +110,158 @@ final class SpeakerPlayer {
     Session s = session;
     Sync current = sync;
     if (s != null) return s.status;
-    if (current != null && failedSerial == current.serial()) return failure;
+    if (current != null && failedSession == current.session()) return failure;
     return null;
   }
 
+  /** Barras decorativas mientras suena (WaterMedia no expone el espectro). */
   float band(int i) {
     Session s = session;
-    return s != null && s.sound != null ? s.feed.band(i) : 0;
+    if (s == null || s.player == null || !s.player.playing()) return 0;
+    double t = s.player.time() / 1000.0;
+    double v = 0.55 + 0.25 * Math.sin(t * (2.1 + i * 0.37) + i * 1.7) + 0.2 * Math.sin(t * (5.3 - i * 0.21) + i);
+    return (float) Math.clamp(v * (1 - i / 24.0), 0, 1);
   }
 
   String videoId() {
     Session s = session;
-    return s != null ? s.feed.videoId : "";
+    return s != null ? s.videoId : "";
   }
 
-  /** Un intento de reproducir una canción en un punto concreto. */
+  /** Una canción concreta en este parlante: sus enlaces posibles y el reproductor de WaterMedia. */
   private final class Session {
-    final int serial;
+    final int id;
     final Track track;
-    final Feed feed;
-    volatile boolean ready, failed;
+    volatile boolean failed, closed;
     volatile String status = "Cargando audio…";
-    Sound sound;
-    long started;
+    volatile String videoId = "";
+    private volatile MRL pending;
+    private volatile List<URI> options = List.of();
+    private volatile Exception first;
+    private int next;
+    MediaPlayer player;
+    private boolean readySent;
+    private long createdAt;
 
-    Session(int serial, Track track) {
-      this.serial = serial;
+    Session(int id, Track track) {
+      this.id = id;
       this.track = track;
-      Resolver resolver = Resolver.get();
-      feed = new Feed(resolver.manager, resolver::prepare, () -> expectedFor(serial));
     }
 
-    void start() {
+    /** Busca en segundo plano el primer enlace que WaterMedia pueda resolver, desde {@code from}. */
+    void load(int from) {
       Resolver resolver = Resolver.get();
       resolver.workers.execute(
           () -> {
             try {
-              open(resolver);
-              ready = true;
-            } catch (CancellationException ignored) {
-            } catch (Exception e) {
-              if (!feed.closed) {
-                status = Resolver.describe(e);
-                failed = true;
+              if (options.isEmpty()) options = resolver.candidates(track);
+              for (int i = from; i < options.size() && !closed; i++) {
+                try {
+                  MRL mrl = Media.resolve(options.get(i), 90_000);
+                  next = i + 1;
+                  videoId = idOf(options.get(i));
+                  pending = mrl;
+                  return;
+                } catch (InterruptedException e) {
+                  return;
+                } catch (Exception e) {
+                  if (first == null) first = e;
+                }
               }
+              if (closed) return;
+              // El vídeo exacto no se puede reproducir en este PC: otra versión de la misma canción.
+              if (!track.id().isEmpty() && options.size() == 1) {
+                status = "Buscando otra versión…";
+                List<URI> more = new ArrayList<>(options);
+                try {
+                  more.addAll(resolver.alternatives(track));
+                } catch (Exception ignored) {
+                }
+                if (more.size() > options.size()) {
+                  int start = options.size();
+                  options = List.copyOf(more);
+                  load(start);
+                  return;
+                }
+              }
+              fail(first != null ? first : new java.io.IOException("Vídeo no disponible"));
+            } catch (Exception e) {
+              fail(e);
             }
           });
     }
 
-    private void open(Resolver resolver) throws Exception {
-      Exception first;
-      try {
-        feed.open(resolver.candidates(track), track.seconds());
+    private void fail(Exception e) {
+      if (closed) return;
+      status = Resolver.describe(e);
+      failed = true;
+    }
+
+    /** Hilo del cliente: crea el reproductor cuando hay enlace, ajusta volumen y reloj. */
+    void tick() {
+      MRL ready = pending;
+      if (ready != null && player == null) {
+        pending = null;
+        try {
+          player = Media.player(ready);
+          player.tolerance(300);
+          createdAt = System.nanoTime();
+          readySent = false;
+          dirty = true;
+        } catch (Exception e) {
+          if (first == null) first = e;
+          load(next);
+          return;
+        }
+      }
+      if (player == null) return;
+      Sync s = sync;
+      if (player.error()) {
+        Throwable cause = player.exception();
+        if (first == null) first = cause instanceof Exception e ? e : new RuntimeException(cause);
+        release();
+        status = "Probando otra fuente…";
+        load(next);
         return;
-      } catch (CancellationException e) {
-        throw e;
-      } catch (Exception e) {
-        first = e;
       }
-      if (track.id().isEmpty() || feed.closed) throw first;
-      // El vídeo exacto no se puede reproducir en este PC: otra versión de la misma canción.
-      status = "Buscando otra versión…";
-      List<AudioTrack> others;
-      try {
-        others =
-            resolver.search(track).stream()
-                .filter(t -> !t.getIdentifier().equals(track.id()))
-                .toList();
-      } catch (Exception e) {
-        throw first;
+      player.volume(Math.round(gain() * Settings.volume() * 100));
+      if (dirty || ++revision % 20 == 0) {
+        dirty = false;
+        long duration = track.seconds() * 1000L;
+        long at = Math.clamp(s.expected(), 0, duration);
+        MediaPlayer.Status target =
+            s.loading() || s.paused() ? MediaPlayer.Status.PAUSED : MediaPlayer.Status.PLAYING;
+        player.sync(new MediaPlayer.PlayerState(revision, target, at, duration, 1f, false, false));
       }
-      if (others.isEmpty()) throw first;
-      try {
-        feed.open(others, track.seconds());
-      } catch (CancellationException e) {
-        throw e;
-      } catch (Exception e) {
-        throw first;
+      MediaPlayer.Status now = player.status();
+      if (now == MediaPlayer.Status.PLAYING) status = "Reproduciendo";
+      else if (now == MediaPlayer.Status.PAUSED) status = s.paused() ? "En pausa" : "Listo";
+      else if (now == MediaPlayer.Status.BUFFERING) status = "Cargando audio…";
+      // Avisa al servidor de que aquí ya se puede empezar: la canción no avanza mientras carga.
+      if (s.loading() && !readySent && (now == MediaPlayer.Status.PAUSED || now == MediaPlayer.Status.PLAYING)) {
+        readySent = true;
+        ParlanteClient.send("ready " + SpeakerPlayer.this.id + " " + this.id);
+      }
+      if (!readySent && System.nanoTime() - createdAt > 60_000_000_000L) {
+        if (first == null) first = new java.util.concurrent.TimeoutException("tardó demasiado");
+        release();
+        load(next);
       }
     }
 
-    void play(MinecraftClient client) {
-      sound = new Sound(SpeakerPlayer.this, new Stream(feed));
-      started = System.nanoTime();
-      status = "Reproduciendo";
-      client.getSoundManager().play(sound);
+    private void release() {
+      if (player != null) player.release();
+      player = null;
     }
 
     void close() {
-      feed.close();
-      if (sound != null) {
-        sound.finish();
-        MinecraftClient.getInstance().getSoundManager().stop(sound);
-      }
+      closed = true;
+      release();
     }
   }
 
-  /** Lo que Minecraft lee en bloques de un segundo desde su hilo de sonido. */
-  private static final class Stream implements AudioStream {
-    private static final AudioFormat FORMAT = new AudioFormat(Resolver.RATE, 16, 1, true, false);
-    private final Feed feed;
-
-    Stream(Feed feed) {
-      this.feed = feed;
-    }
-
-    @Override
-    public AudioFormat getFormat() {
-      return FORMAT;
-    }
-
-    /**
-     * Un único búfer reutilizado: Minecraft copia los datos a OpenAL (alBufferData) en cuanto se
-     * los devolvemos, así que no hace falta reservar memoria nueva cada segundo.
-     */
-    private ByteBuffer buffer;
-
-    @Override
-    public ByteBuffer read(int size) {
-      int bytes = Math.max(2, size & ~1);
-      if (buffer == null || buffer.capacity() < bytes) buffer = BufferUtils.createByteBuffer(bytes);
-      ByteBuffer out = buffer;
-      out.clear().limit(bytes);
-      feed.read(out);
-      out.flip();
-      return out;
-    }
-
-    @Override
-    public void close() {}
-  }
-
-  /** Sonido situado en el parlante. El volumen se recalcula en cada tick según la distancia. */
-  private static final class Sound extends MovingSoundInstance {
-    private final SpeakerPlayer owner;
-    private final Stream stream;
-
-    Sound(SpeakerPlayer owner, Stream stream) {
-      super(SoundEvent.of(ParlanteClient.SOUND), SoundCategory.RECORDS, SoundInstance.createRandom());
-      this.owner = owner;
-      this.stream = stream;
-      attenuationType = AttenuationType.NONE;
-      relative = false;
-      repeat = false;
-      tick();
-    }
-
-    @Override
-    public void tick() {
-      Sync s = owner.sync;
-      if (s != null) {
-        x = s.x();
-        y = s.y();
-        z = s.z();
-      }
-      volume = owner.gain();
-    }
-
-    @Override
-    public boolean shouldAlwaysPlay() {
-      return true;
-    }
-
-    @Override
-    public CompletableFuture<AudioStream> getAudioStream(
-        SoundLoader loader, Identifier id, boolean repeatInstantly) {
-      return CompletableFuture.completedFuture(stream);
-    }
-
-    void finish() {
-      setDone();
-    }
+  private static String idOf(URI uri) {
+    String q = uri.getRawQuery();
+    return q != null && q.startsWith("v=") && Track.ID.matcher(q.substring(2)).matches() ? q.substring(2) : "";
   }
 }

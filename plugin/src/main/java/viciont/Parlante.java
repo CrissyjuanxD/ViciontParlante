@@ -18,20 +18,21 @@ import org.bukkit.plugin.java.JavaPlugin;
  */
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
-  static final int PROTOCOL = 3;
-  static final String MOD = "ViciontParlante-Fabric-2.1.1.jar";
+  static final int PROTOCOL = 4;
+  static final String MOD = "ViciontParlante-Fabric-2.2.0.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
   private final Map<UUID, Integer> clients = new HashMap<>();
   private final Map<UUID, Upload> uploads = new HashMap<>();
   private final Map<UUID, Long> nextUpload = new HashMap<>();
+  private static final int MAX_QUEUE = 500;
   private int maxRadius, limit, defaultRadius, defaultVolume;
   private long tick;
 
   private static final class View {
     final Speaker s;
-    int page;
+    int revision = -1;
     long last = -1;
 
     View(Speaker s) {
@@ -158,7 +159,6 @@ public final class Parlante extends JavaPlugin implements Listener {
     Speaker s = speakers.computeIfAbsent(id, k -> new Speaker(k, d, defaultRadius, defaultVolume));
     if (!valid(s, p)) return;
     View view = new View(s);
-    view.page = s.index / 5;
     views.put(p.getUniqueId(), view);
     send(p, view, true);
   }
@@ -191,6 +191,10 @@ public final class Parlante extends JavaPlugin implements Listener {
       return;
     }
     if (!modded(id)) return;
+    if (name.equals("ready")) {
+      ready(p, arg);
+      return;
+    }
     if (name.startsWith("q")) {
       upload(p, name, arg);
       return;
@@ -214,7 +218,6 @@ public final class Parlante extends JavaPlugin implements Listener {
     }
     long now = System.currentTimeMillis();
     switch (name) {
-      case "page" -> v.page = Math.clamp(n, 0, Math.max(0, (s.list.size() - 1) / 5));
       case "radius" -> {
         s.radius = Math.clamp(n, 3, maxRadius);
         s.dirty = true;
@@ -285,12 +288,12 @@ public final class Parlante extends JavaPlugin implements Listener {
           uploads.remove(id);
           return;
         }
-        if (++u.parts > 12) {
+        if (++u.parts > 30) {
           uploads.remove(id);
           return;
         }
         for (JsonElement element : array) {
-          if (u.tracks.size() >= 100) break;
+          if (u.tracks.size() >= MAX_QUEUE) break;
           Track t = Track.parse(element);
           if (t != null) u.tracks.add(t);
         }
@@ -307,11 +310,27 @@ public final class Parlante extends JavaPlugin implements Listener {
         }
         long now = System.currentTimeMillis();
         s.replace(u.tracks, now);
-        for (View v : views.values()) if (v.s == s) v.page = s.index / 5;
         sync(s, now);
         refresh(s);
       }
       default -> {}
+    }
+  }
+
+  /** «ready <parlante> <sesión>»: ese jugador ya puede reproducir la canción. */
+  private void ready(Player p, String arg) {
+    String[] parts = arg.split(" ");
+    if (parts.length != 2) return;
+    try {
+      Speaker s = speakers.get(UUID.fromString(parts[0]));
+      if (s == null || !s.listeners.contains(p.getUniqueId())) return;
+      long now = System.currentTimeMillis();
+      s.ready(Integer.parseInt(parts[1]), now);
+      if (s.dirty) {
+        sync(s, now);
+        refresh(s);
+      }
+    } catch (IllegalArgumentException ignored) {
     }
   }
 
@@ -388,6 +407,8 @@ public final class Parlante extends JavaPlugin implements Listener {
     o.addProperty("r", s.radius);
     o.addProperty("v", s.volume);
     o.addProperty("n", s.serial);
+    o.addProperty("q", s.session);
+    o.addProperty("w", s.loading);
     o.addProperty("t", s.position(now));
     o.addProperty("p", s.paused);
     track.write(o, "");
@@ -421,8 +442,7 @@ public final class Parlante extends JavaPlugin implements Listener {
     o.addProperty("playing", s.active && !s.paused);
     o.addProperty("shuffle", s.shuffle);
     o.addProperty("size", s.list.size());
-    v.page = Math.min(v.page, Math.max(0, (s.list.size() - 1) / 5));
-    o.addProperty("page", v.page);
+    o.addProperty("rev", s.revision);
     Track song = s.current();
     if (song != null) {
       o.addProperty("title", song.title());
@@ -431,10 +451,19 @@ public final class Parlante extends JavaPlugin implements Listener {
       o.addProperty("vid", song.id());
       o.addProperty("img", song.image());
     }
-    JsonArray titles = new JsonArray();
-    for (int i = v.page * 5; i < Math.min(v.page * 5 + 5, s.list.size()); i++)
-      titles.add(s.list.get(i).title());
-    o.add("titles", titles);
+    // La cola entera solo viaja cuando cambia: el cliente la guarda, la recorre y la filtra.
+    if (open || v.revision != s.revision) {
+      v.revision = s.revision;
+      JsonArray queue = new JsonArray();
+      for (Track t : s.list) {
+        JsonArray row = new JsonArray();
+        row.add(t.title());
+        row.add(t.artist());
+        row.add(t.seconds());
+        queue.add(row);
+      }
+      o.add("queue", queue);
+    }
     p.sendPluginMessage(this, CHANNEL, ((open ? "\2" : "\3") + o).getBytes(StandardCharsets.UTF_8));
   }
 }

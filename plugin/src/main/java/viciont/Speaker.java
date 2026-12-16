@@ -9,20 +9,23 @@ import org.bukkit.entity.ItemDisplay;
  * reloj del sistema y los clientes reproducen la canción en el segundo que les indica.
  */
 final class Speaker {
-  /** Margen antes de cada canción para que los clientes tengan tiempo de cargarla. */
-  static final long PREROLL = 1500;
+  /** Si ningún cliente avisa de que tiene la canción cargada, empieza igualmente tras este tiempo. */
+  static final long LOAD_TIMEOUT = 20_000;
 
   final UUID id;
   final ItemDisplay display;
   final List<Track> list = new ArrayList<>();
+  /** Cambia cada vez que cambia la cola: los clientes solo reciben la lista entera entonces. */
+  int revision;
   final List<Integer> bag = new ArrayList<>();
   final Deque<Integer> history = new ArrayDeque<>();
   /** Jugadores que reciben la sincronización de este parlante. */
   final Set<UUID> listeners = new HashSet<>();
 
-  int radius, volume, index, serial;
-  boolean shuffle, paused, active, dirty;
-  long anchor, pausedAt, idle, nextAction, searchingUntil;
+  int radius, volume, index, serial, session;
+  /** La canción está parada en 0 hasta que algún cliente la tiene cargada. */
+  boolean shuffle, paused, active, dirty, loading;
+  long anchor, pausedAt, idle, nextAction, searchingUntil, loadingSince;
   String status = "En espera";
 
   Speaker(UUID id, ItemDisplay display, int radius, int volume) {
@@ -36,10 +39,10 @@ final class Speaker {
     return list.isEmpty() ? null : list.get(Math.min(index, list.size() - 1));
   }
 
-  /** Posición en milisegundos. Es negativa durante el margen inicial. */
+  /** Posición en milisegundos. */
   long position(long now) {
-    if (!active) return 0;
-    return paused ? pausedAt : now - anchor;
+    if (!active || loading) return 0;
+    return paused ? pausedAt : Math.max(0, now - anchor);
   }
 
   private void changed() {
@@ -52,12 +55,16 @@ final class Speaker {
     bag.remove(Integer.valueOf(i));
     active = true;
     paused = false;
-    anchor = offsetMs > 0 ? now - offsetMs : now + PREROLL;
-    status = "Reproduciendo";
+    session++;
+    loading = offsetMs <= 0;
+    loadingSince = now;
+    anchor = now - Math.max(0, offsetMs);
+    status = loading ? "Cargando…" : "Reproduciendo";
     changed();
   }
 
   void replace(List<Track> tracks, long now) {
+    revision++;
     list.clear();
     list.addAll(tracks);
     bag.clear();
@@ -66,8 +73,24 @@ final class Speaker {
     play(shuffle ? ThreadLocalRandom.current().nextInt(list.size()) : 0, 0, now);
   }
 
+  /** Un cliente ya tiene la canción lista: empieza para todos desde el principio. */
+  void ready(int session, long now) {
+    if (!active || !loading || session != this.session) return;
+    loading = false;
+    anchor = now + 250; // margen para que el aviso llegue a todos los clientes a la vez
+    if (paused) pausedAt = 0;
+    status = paused ? "En pausa" : "Reproduciendo";
+    changed();
+  }
+
   void togglePause(long now) {
     if (!active) return;
+    if (loading) {
+      paused = !paused;
+      status = paused ? "En pausa" : "Cargando…";
+      changed();
+      return;
+    }
     if (paused) {
       anchor = now - pausedAt;
       paused = false;
@@ -85,6 +108,7 @@ final class Speaker {
       play(index, ms, now);
       return;
     }
+    loading = false;
     if (paused) pausedAt = ms;
     else anchor = now - ms;
     changed();
@@ -93,11 +117,13 @@ final class Speaker {
   void halt(String status) {
     active = false;
     paused = false;
+    loading = false;
     this.status = status;
     changed();
   }
 
   void clear() {
+    revision++;
     list.clear();
     bag.clear();
     history.clear();
@@ -142,6 +168,10 @@ final class Speaker {
 
   /** Avanza solo cuando la canción ha terminado según su duración. */
   void update(long now) {
+    // Nadie con el mod cerca, o nadie lo consigue cargar: la canción empieza igualmente.
+    if (active && loading
+        && (now - loadingSince > LOAD_TIMEOUT || (listeners.isEmpty() && now - loadingSince > 1500)))
+      ready(session, now);
     Track track = current();
     if (active && !paused && track != null && position(now) >= track.seconds() * 1000L + 500)
       next(true, now);

@@ -1,12 +1,6 @@
 package viciont;
 
 import com.google.gson.*;
-import com.sedmelluq.discord.lavaplayer.format.Pcm16AudioDataFormat;
-import com.sedmelluq.discord.lavaplayer.container.MediaContainerRegistry;
-import com.sedmelluq.discord.lavaplayer.player.DefaultAudioPlayerManager;
-import com.sedmelluq.discord.lavaplayer.source.http.HttpAudioSourceManager;
-import com.sedmelluq.discord.lavaplayer.track.*;
-import dev.lavalink.youtube.YoutubeAudioSourceManager;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLDecoder;
@@ -18,17 +12,13 @@ import java.util.concurrent.*;
 import java.util.regex.*;
 
 /**
- * Convierte enlaces en canciones y canciones en pistas reproducibles. Se ejecuta en el PC de cada
- * jugador, con su propia conexión. El enlace del audio de YouTube lo da WaterMedia; los archivos
- * de audio directos (MP3, OGG…) se leen tal cual.
+ * Convierte enlaces en canciones (título, artista, duración) y canciones en enlaces que WaterMedia
+ * reproduce. Se ejecuta en el PC de cada jugador, con su propia conexión.
  */
 final class Resolver implements AutoCloseable {
-  static final int RATE = 48000;
-  static final int MAX = 100;
+  static final int MAX = 500;
   private static Resolver instance;
 
-  final DefaultAudioPlayerManager manager = new DefaultAudioPlayerManager();
-  private final YoutubeAudioSourceManager youtube = new YoutubeAudioSourceManager();
   final ExecutorService workers =
       Executors.newFixedThreadPool(
           4, r -> Thread.ofPlatform().daemon().name("ViciontParlante-carga").unstarted(r));
@@ -37,22 +27,14 @@ final class Resolver implements AutoCloseable {
           .connectTimeout(Duration.ofSeconds(7))
           .followRedirects(HttpClient.Redirect.NORMAL)
           .build();
-  /** Enlaces de audio de YouTube ya resueltos, hasta que caducan (unas horas). */
-  private final Map<String, WaterMediaBridge.Audio> streams =
-      Collections.synchronizedMap(
-          new LinkedHashMap<>(16, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, WaterMediaBridge.Audio> eldest) {
-              return size() > 64;
-            }
-          });
-  private volatile String googleAgent;
-  private final Map<String, List<AudioTrack>> cache =
+  private final YouTube youtube = new YouTube(http);
+  /** Búsquedas ya hechas: la misma canción no se vuelve a buscar. */
+  private final Map<String, List<YouTube.Hit>> searches =
       Collections.synchronizedMap(
           new LinkedHashMap<>(64, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<String, List<AudioTrack>> eldest) {
-              return size() > 300;
+            protected boolean removeEldestEntry(Map.Entry<String, List<YouTube.Hit>> eldest) {
+              return size() > 200;
             }
           });
 
@@ -66,51 +48,9 @@ final class Resolver implements AutoCloseable {
     instance = null;
   }
 
-  Resolver() {
-    // 48 kHz mono: el formato que el motor de sonido de Minecraft puede situar en el espacio.
-    manager.getConfiguration().setOutputFormat(new Pcm16AudioDataFormat(1, RATE, 960, false));
-    manager.setUseSeekGhosting(false);
-    manager.setFrameBufferDuration(2000); // el búfer principal es la cola de Feed
-    manager.setPlayerCleanupThreshold(TimeUnit.MINUTES.toMillis(2));
-    youtube.setPlaylistPageCount(1);
-    youtube
-        .getHttpInterfaceManager()
-        .configureRequests(
-            config ->
-                org.apache.http.client.config.RequestConfig.copy(config)
-                    .setConnectTimeout(8000)
-                    .setConnectionRequestTimeout(8000)
-                    .setSocketTimeout(15000)
-                    .build());
-    // YouTube (búsquedas y datos) y HTTPS (audio de YouTube y archivos directos). Nunca archivos
-    // locales: los enlaces directos pasan antes por Track.safeUrl.
-    manager.registerSourceManager(youtube);
-    var direct = new HttpAudioSourceManager(MediaContainerRegistry.DEFAULT_REGISTRY);
-    direct.configureRequests(
-        config ->
-            org.apache.http.client.config.RequestConfig.copy(config)
-                .setConnectTimeout(8000)
-                .setConnectionRequestTimeout(8000)
-                .setSocketTimeout(15000)
-                .build());
-    // googlevideo.com exige el mismo User-Agent con el que WaterMedia obtuvo el enlace.
-    direct.configureBuilder(
-        builder ->
-            builder.addInterceptorFirst(
-                (org.apache.http.HttpRequestInterceptor)
-                    (request, context) -> {
-                      String agent = googleAgent;
-                      var host = org.apache.http.client.protocol.HttpClientContext.adapt(context).getTargetHost();
-                      if (agent != null && host != null && host.getHostName().endsWith(".googlevideo.com"))
-                        request.setHeader("User-Agent", agent);
-                    }));
-    manager.registerSourceManager(direct);
-  }
-
   @Override
   public void close() {
     workers.shutdownNow();
-    manager.shutdown();
     http.shutdownNow();
   }
 
@@ -169,11 +109,46 @@ final class Resolver implements AutoCloseable {
     String list = query(uri, "list");
     // Un enlace con list= carga la lista. Las mezclas automáticas (RD...) se tratan como vídeo.
     if (list.matches("[a-zA-Z0-9_-]{2,100}") && (!list.startsWith("RD") || id.isEmpty())) {
-      List<Track> tracks = tracks(items("https://www.youtube.com/playlist?list=" + list));
+      List<Track> tracks = new ArrayList<>();
+      for (YouTube.Hit hit : youtube.playlist(list, MAX)) tracks.add(track(hit));
       if (!tracks.isEmpty() || id.isEmpty()) return tracks;
     }
     if (!Track.ID.matcher(id).matches()) throw new IllegalArgumentException("Enlace no válido");
-    return List.of(video(id));
+    try {
+      Track track = track(youtube.video(id));
+      Media.preload(watch(id)); // quien pega el enlace suele ser el primero en oírlo
+      return List.of(track);
+    } catch (IllegalArgumentException e) {
+      throw e;
+    } catch (Exception e) {
+      return List.of(fromWaterMedia(id, e));
+    }
+  }
+
+  /** Si la web de YouTube no da la ficha, los datos salen de WaterMedia (que ya deja el audio listo). */
+  private static Track fromWaterMedia(String id, Exception failure) throws Exception {
+    try {
+      var source = Media.resolve(watch(id), 90_000).source(0);
+      var info = source == null ? null : source.metadata();
+      if (info != null && info.durationMs() > 0 && info.title() != null && !info.title().isBlank())
+        return new Track(
+            id,
+            info.title(),
+            Objects.toString(info.author(), "").replaceFirst(" - Topic$", ""),
+            (int) Math.min(info.durationMs() / 1000, 36000),
+            "");
+    } catch (Exception e) {
+      failure.addSuppressed(e);
+    }
+    throw failure;
+  }
+
+  private static Track track(YouTube.Hit hit) {
+    return new Track(hit.id(), hit.title(), hit.author(), hit.seconds(), "");
+  }
+
+  static URI watch(String id) {
+    return URI.create("https://www.youtube.com/watch?v=" + id);
   }
 
   /** Un archivo de audio directo (MP3, OGG, M4A, FLAC, WAV…) en un enlace HTTPS público. */
@@ -181,102 +156,28 @@ final class Resolver implements AutoCloseable {
     String url = Track.safeUrl(link);
     if (url.isEmpty())
       throw new IllegalArgumentException("Usa YouTube, Spotify o un enlace HTTPS a un audio");
-    List<AudioTrack> found;
+    int seconds;
+    String title = "", artist = "";
     try {
-      found = items(url);
+      var mrl = Media.resolve(URI.create(url), 30_000);
+      seconds = Media.probe(mrl);
+      var source = mrl.source(0);
+      if (source != null && source.metadata() != null) {
+        title = Objects.toString(source.metadata().title(), "");
+        artist = Objects.toString(source.metadata().author(), "");
+      }
     } catch (Exception e) {
       throw new IllegalArgumentException("No es un archivo de audio compatible");
     }
-    if (found.isEmpty()) throw new IllegalArgumentException("No es un archivo de audio compatible");
-    AudioTrack t = found.getFirst();
-    if (t.getInfo().isStream || seconds(t) <= 0)
-      throw new IllegalArgumentException("Solo archivos de audio, no radios");
-    String title = Objects.toString(t.getInfo().title, "");
-    if (title.isBlank() || title.equals("Unknown title")) {
+    if (seconds <= 0) throw new IllegalArgumentException("Solo archivos de audio, no radios");
+    if (title.isBlank()) {
       String path = URI.create(url).getPath();
       title = URLDecoder.decode(path.substring(path.lastIndexOf('/') + 1), StandardCharsets.UTF_8)
           .replaceFirst("\\.[A-Za-z0-9]{2,5}$", "");
       if (title.isBlank()) title = URI.create(url).getHost();
     }
-    String artist = Objects.toString(t.getInfo().author, "");
-    if (artist.equals("Unknown artist")) artist = "";
     if (artist.isBlank()) artist = URI.create(url).getHost();
-    cache.put("u:" + url, List.of(t));
-    return new Track("", title, artist, seconds(t), "", url);
-  }
-
-  /** Datos de un vídeo. Si YouTube bloquea la ficha, se buscan por título con su oEmbed. */
-  private Track video(String id) throws Exception {
-    try {
-      List<Track> found = tracks(List.of(direct(id)));
-      if (!found.isEmpty()) return found.getFirst();
-    } catch (Exception blocked) {
-      Track fallback = videoFromSearch(id);
-      if (fallback != null) return fallback;
-      throw blocked;
-    }
-    throw new IOException("Vídeo no disponible");
-  }
-
-  private Track videoFromSearch(String id) {
-    try {
-      String body =
-          new String(
-              get(
-                  "https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v="
-                      + id,
-                  200_000),
-              StandardCharsets.UTF_8);
-      JsonObject o = JsonParser.parseString(body).getAsJsonObject();
-      String title = o.get("title").getAsString();
-      for (AudioTrack t : items("ytsearch:" + title)) {
-        if (!t.getIdentifier().equals(id)) continue;
-        List<Track> found = tracks(List.of(t));
-        if (!found.isEmpty()) return found.getFirst();
-      }
-    } catch (Exception ignored) {
-    }
-    return null;
-  }
-
-  private List<AudioTrack> items(String source) throws Exception {
-    AudioItem item = manager.loadItemSync(source);
-    if (item instanceof AudioPlaylist list) return list.getTracks();
-    if (item instanceof AudioTrack track) return List.of(track);
-    return List.of();
-  }
-
-  private static int seconds(AudioTrack t) {
-    long length = t.getDuration();
-    return length > 0 && length != Long.MAX_VALUE ? (int) Math.min(length / 1000, 36000) : 0;
-  }
-
-  private static boolean playable(AudioTrack t) {
-    var info = t.getInfo();
-    String title = Objects.toString(info.title, "");
-    return !info.isStream
-        && Track.ID.matcher(Objects.toString(info.identifier, "")).matches()
-        && !title.isBlank()
-        && !title.startsWith("[Private")
-        && !title.startsWith("[Deleted")
-        && seconds(t) > 0;
-  }
-
-  private List<Track> tracks(List<AudioTrack> items) {
-    List<Track> result = new ArrayList<>();
-    for (AudioTrack t : items) {
-      if (!playable(t)) continue;
-      cache.put("v:" + t.getIdentifier(), List.of(t));
-      result.add(
-          new Track(
-              t.getIdentifier(),
-              t.getInfo().title,
-              Objects.toString(t.getInfo().author, "").replaceFirst(" - Topic$", ""),
-              seconds(t),
-              ""));
-      if (result.size() == MAX) break;
-    }
-    return result;
+    return new Track("", Track.clean(title, 120), Track.clean(artist, 80), seconds, "", url);
   }
 
   private byte[] get(String url, int max) throws Exception {
@@ -344,7 +245,7 @@ final class Resolver implements AutoCloseable {
     for (JsonElement el : songs) {
       if (!el.isJsonObject()) continue;
       JsonObject o = el.getAsJsonObject();
-      if (o.has("isPlayable") && !o.get("isPlayable").getAsBoolean()) continue;
+      // Se ignora isPlayable: el audio sale de YouTube, no de Spotify.
       String title = text(o, "title");
       if (title.isBlank()) title = text(o, "name");
       String artist = text(o, "subtitle");
@@ -367,83 +268,26 @@ final class Resolver implements AutoCloseable {
   // ---------------------------------------------------------------- reproducción
 
   /**
-   * Audio del vídeo listo para reproducir: el enlace lo da WaterMedia y, como último recurso, se
-   * prueba el lector de YouTube integrado (que YouTube bloquea casi siempre desde 2026).
-   */
-  AudioTrack stream(String id) throws Exception {
-    Exception failure;
-    try {
-      WaterMediaBridge.Audio link = streams.get(id);
-      if (link == null || link.expires() < System.currentTimeMillis()) {
-        link = WaterMediaBridge.audio(id);
-        streams.put(id, link);
-      }
-      if (link.agent() != null) googleAgent = link.agent();
-      try {
-        List<AudioTrack> found = items(link.url());
-        if (found.isEmpty()) throw new IOException("Vídeo sin audio disponible");
-        AudioTrack track = found.getFirst();
-        track.setUserData(id);
-        return track;
-      } catch (Exception e) {
-        streams.remove(id);
-        throw e;
-      }
-    } catch (Exception e) {
-      failure = e;
-    }
-    try {
-      return direct(id);
-    } catch (Exception e) {
-      // El motivo que importa es el de WaterMedia, no el del lector integrado.
-      failure.addSuppressed(e);
-      throw failure;
-    }
-  }
-
-  /** Lo que de verdad se reproduce: las pistas de YouTube pasan por {@link #stream}. */
-  AudioTrack prepare(AudioTrack option) throws Exception {
-    if (option.getSourceManager() instanceof YoutubeAudioSourceManager)
-      return stream(option.getIdentifier());
-    return option;
-  }
-
-  /** El vídeo exacto de la cola con el lector integrado. Lanza una excepción si YouTube no lo entrega. */
-  AudioTrack direct(String id) throws Exception {
-    List<AudioTrack> cached = cache.get("v:" + id);
-    if (cached != null) return cached.getFirst();
-    List<AudioTrack> found = items("https://www.youtube.com/watch?v=" + id);
-    if (found.isEmpty()) throw new IOException("Vídeo no disponible");
-    cache.put("v:" + id, List.of(found.getFirst()));
-    return found.getFirst();
-  }
-
-  /**
    * Versiones de la canción encontradas en YouTube, por relevancia y con duración parecida. Sirve
-   * para las canciones de Spotify y como respaldo cuando el vídeo exacto está bloqueado.
+   * para las canciones de Spotify y como respaldo cuando el vídeo exacto no se puede reproducir.
    */
-  List<AudioTrack> search(Track track) throws Exception {
-    String key = "s:" + track.query() + "|" + track.seconds();
-    List<AudioTrack> cached = cache.get(key);
+  List<YouTube.Hit> search(Track track) throws Exception {
+    String key = track.query() + "|" + track.seconds();
+    List<YouTube.Hit> cached = searches.get(key);
     if (cached != null) return cached;
-    List<AudioTrack> hits = new ArrayList<>();
-    for (AudioTrack t : items("ytsearch:" + track.query())) {
-      if (playable(t)) hits.add(t);
-      if (hits.size() == 8) break;
-    }
+    List<YouTube.Hit> hits = youtube.search(track.query(), 8);
     if (hits.isEmpty()) throw new IOException("YouTube no encontró la canción");
     int tolerance = Math.max(15, track.seconds() / 10);
-    List<AudioTrack> close = new ArrayList<>();
-    for (AudioTrack t : hits)
-      if (Math.abs(seconds(t) - track.seconds()) <= tolerance) close.add(t);
-    List<AudioTrack> result =
+    List<YouTube.Hit> close = new ArrayList<>();
+    for (YouTube.Hit h : hits) if (Math.abs(h.seconds() - track.seconds()) <= tolerance) close.add(h);
+    List<YouTube.Hit> result =
         close.isEmpty() ? new ArrayList<>(hits.subList(0, Math.min(2, hits.size()))) : close;
     // Orden estable: primero la relevancia de YouTube, corregida por lo que parece el audio original.
-    Map<AudioTrack, Integer> rank = new HashMap<>();
+    Map<YouTube.Hit, Integer> rank = new HashMap<>();
     for (int i = 0; i < hits.size(); i++) rank.put(hits.get(i), i * 2 + score(track, hits.get(i)));
     result.sort(Comparator.comparingInt(rank::get));
-    result = List.copyOf(result.subList(0, Math.min(4, result.size())));
-    cache.put(key, result);
+    result = List.copyOf(result.subList(0, Math.min(3, result.size())));
+    searches.put(key, result);
     return result;
   }
 
@@ -453,13 +297,12 @@ final class Resolver implements AutoCloseable {
               + "instrumental|432 ?hz|reverb|acoustic|acústic[oa]|bass boosted|1 hour|1 hora)\\b");
 
   /** Puntos de penalización: menos es mejor. */
-  private static int score(Track wanted, AudioTrack hit) {
-    String title = Objects.toString(hit.getInfo().title, "").toLowerCase(Locale.ROOT);
-    String author = Objects.toString(hit.getInfo().author, "").toLowerCase(Locale.ROOT);
+  private static int score(Track wanted, YouTube.Hit hit) {
+    String title = hit.title().toLowerCase(Locale.ROOT);
+    String author = hit.author().toLowerCase(Locale.ROOT);
     String original = wanted.title().toLowerCase(Locale.ROOT);
     String artist = wanted.artist().split("\\s*,\\s*")[0].toLowerCase(Locale.ROOT);
-    int points = Math.abs(seconds(hit) - wanted.seconds()) / 4;
-    if (author.endsWith(" - topic")) points -= 6;
+    int points = Math.abs(hit.seconds() - wanted.seconds()) / 4;
     if (!artist.isBlank() && author.contains(artist)) points -= 4;
     if (title.contains("official audio") || title.contains("audio oficial")) points -= 4;
     if (title.contains("lyric") || title.contains("letra")) points += 2;
@@ -468,21 +311,28 @@ final class Resolver implements AutoCloseable {
     return points;
   }
 
-  /** Lista ordenada de pistas a intentar para una canción. */
-  List<AudioTrack> candidates(Track track) throws Exception {
-    if (!track.url().isEmpty()) {
-      List<AudioTrack> cached = cache.get("u:" + track.url());
-      return cached != null ? cached : items(track.url());
-    }
-    if (track.id().isEmpty()) return search(track);
-    return List.of(stream(track.id()));
+  /** Enlaces a intentar, en orden, para una canción. */
+  List<URI> candidates(Track track) throws Exception {
+    if (!track.url().isEmpty()) return List.of(URI.create(track.url()));
+    if (!track.id().isEmpty()) return List.of(watch(track.id()));
+    List<URI> out = new ArrayList<>();
+    for (YouTube.Hit hit : search(track)) out.add(watch(hit.id()));
+    return out;
   }
 
+  /** Otras versiones de una canción de YouTube cuyo vídeo no se pudo reproducir. */
+  List<URI> alternatives(Track track) throws Exception {
+    List<URI> out = new ArrayList<>();
+    for (YouTube.Hit hit : search(track)) if (!hit.id().equals(track.id())) out.add(watch(hit.id()));
+    return out;
+  }
+
+  /** Resuelve la siguiente canción en segundo plano para que empiece sin esperas. */
   void prefetch(Track track) {
     workers.execute(
         () -> {
           try {
-            candidates(track);
+            Media.preload(candidates(track).getFirst());
           } catch (Exception ignored) {
           }
         });
@@ -496,7 +346,7 @@ final class Resolver implements AutoCloseable {
     return e;
   }
 
-  /** Junta los mensajes de las causas y de las excepciones suprimidas (YouTube Source guarda ahí el fallo de cada cliente). */
+  /** Junta los mensajes de las causas y de las excepciones suprimidas . */
   private static void collect(Throwable t, StringBuilder out, int depth) {
     if (t == null || depth > 6 || out.length() > 8000) return;
     out.append(t.getClass().getSimpleName()).append(' ').append(t.getMessage()).append(' ');
@@ -511,7 +361,10 @@ final class Resolver implements AutoCloseable {
     StringBuilder all = new StringBuilder();
     collect(e, all, 0);
     String text = all.toString().toLowerCase(Locale.ROOT);
-    if (text.contains("instala watermedia")) return "Instala WaterMedia";
+    if (text.contains("watermedia") && (text.contains("noclassdef") || text.contains("not loaded")))
+      return "Instala WaterMedia";
+    if (text.contains("blacklist") || text.contains("whitelist") || text.contains("blocked site"))
+      return "Sitio bloqueado en WaterMedia";
     if (text.contains("requires login") || text.contains("sign in") || text.contains("not a bot"))
       return "Bloqueo de YouTube";
     if ((text.contains("age") && text.contains("restrict")) || text.contains("mature"))
@@ -521,8 +374,7 @@ final class Resolver implements AutoCloseable {
       return "Sin conexión";
     if (text.contains("timed out") || text.contains("timeout"))
       return "Tiempo agotado";
-    if (text.contains("unsatisfiedlink") || text.contains("native library"))
-      return "Falta el decodificador de audio";
+    if (text.contains("ffmpeg") || text.contains("no media backend")) return "WaterMedia sin FFmpeg";
     if (text.contains("spotify")) return "Spotify no respondió";
     if (text.contains("no encontró")) return "No está en YouTube";
     if (text.contains("unavailable") || text.contains("not available") || text.contains("private")

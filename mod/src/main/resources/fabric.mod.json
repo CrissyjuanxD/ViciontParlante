@@ -2,15 +2,22 @@
   "schemaVersion": 1,
   "id": "viciontparlante",
   "name": "ViciontParlante",
-  "description": "Música compartida del Parlante de OneBlock. El audio de YouTube, Spotify o enlaces MP3 se reproduce en tu PC y suena desde el parlante. El audio de YouTube lo obtiene con WaterMedia.",
+  "description": "Música compartida del Parlante de OneBlock. El audio de YouTube, Spotify o enlaces MP3 lo reproduce WaterMedia en tu PC y suena desde el parlante.",
   "version": "${version}",
   "environment": "client",
-  "entrypoints": {"client": ["viciont.ParlanteClient"]},
+  "entrypoints": {
+    "client": [
+      "viciont.ParlanteClient"
+    ]
+  },
   "depends": {
     "fabricloader": ">=0.19.3",
     "fabric-api": "*",
     "minecraft": "1.21.11",
     "java": ">=21",
     "watermedia": ">=3.0.0"
-  }
+  },
+  "mixins": [
+    "viciontparlante.mixins.json"
+  ]
 }

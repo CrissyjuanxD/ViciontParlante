@@ -17,8 +17,7 @@ import net.minecraft.network.packet.CustomPayload;
 import net.minecraft.util.Identifier;
 
 public final class ParlanteClient implements ClientModInitializer {
-  static final int PROTOCOL = 3;
-  static final Identifier SOUND = Identifier.of("viciontparlante", "parlante");
+  static final int PROTOCOL = 4;
 
   private record Message(byte[] bytes) implements CustomPayload {
     static final Id<Message> ID = new Id<>(Identifier.of("viciontparlante", "player"));
@@ -57,9 +56,9 @@ public final class ParlanteClient implements ClientModInitializer {
   /** Envía la cola en partes de diez canciones para no pasar del límite de un paquete. */
   static void upload(String speaker, List<Track> tracks) {
     send("qbegin " + speaker);
-    for (int i = 0; i < tracks.size(); i += 10) {
+    for (int i = 0; i < tracks.size(); i += 25) {
       JsonArray part = new JsonArray();
-      for (Track t : tracks.subList(i, Math.min(i + 10, tracks.size()))) part.add(t.json());
+      for (Track t : tracks.subList(i, Math.min(i + 25, tracks.size()))) part.add(t.json());
       send("qadd " + part);
     }
     send("qend");
@@ -138,6 +137,8 @@ public final class ParlanteClient implements ClientModInitializer {
     var state =
         new SpeakerPlayer.Sync(
             o.get("n").getAsInt(),
+            o.has("q") ? o.get("q").getAsInt() : 0,
+            o.has("w") && o.get("w").getAsBoolean(),
             track,
             next,
             o.get("t").getAsLong(),
