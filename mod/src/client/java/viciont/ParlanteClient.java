@@ -1,21 +1,25 @@
 package viciont;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
-import java.util.concurrent.ArrayBlockingQueue;
-import javax.sound.sampled.*;
+import java.util.*;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.*;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.network.RegistryByteBuf;
 import net.minecraft.network.codec.PacketCodec;
 import net.minecraft.network.packet.CustomPayload;
-import net.minecraft.sound.SoundCategory;
 import net.minecraft.util.Identifier;
 
 public final class ParlanteClient implements ClientModInitializer {
+  static final int PROTOCOL = 2;
+  static final Identifier SOUND = Identifier.of("viciontparlante", "parlante");
+
   private record Message(byte[] bytes) implements CustomPayload {
     static final Id<Message> ID = new Id<>(Identifier.of("viciontparlante", "player"));
     static final PacketCodec<RegistryByteBuf, Message> CODEC =
@@ -23,7 +27,7 @@ public final class ParlanteClient implements ClientModInitializer {
             (msg, buf) -> buf.writeBytes(msg.bytes),
             buf -> {
               int length = buf.readableBytes();
-              if (length > 32766) throw new IllegalArgumentException("Mensaje demasiado largo");
+              if (length > 1 << 20) throw new IllegalArgumentException("Mensaje demasiado largo");
               byte[] bytes = new byte[length];
               buf.readBytes(bytes);
               return new Message(bytes);
@@ -34,14 +38,36 @@ public final class ParlanteClient implements ClientModInitializer {
     }
   }
 
-  private boolean joined;
-  private final ArrayBlockingQueue<byte[]> audio = new ArrayBlockingQueue<>(6);
-  private volatile boolean unavailable;
-  private volatile int session;
+  private static final Map<UUID, SpeakerPlayer> players = new HashMap<>();
+  private static boolean joined;
 
   static void send(String command) {
     if (ClientPlayNetworking.canSend(Message.ID))
       ClientPlayNetworking.send(new Message(command.getBytes(StandardCharsets.UTF_8)));
+  }
+
+  static SpeakerPlayer player(String id) {
+    try {
+      return players.get(UUID.fromString(id));
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  /** Envía la cola en partes de diez canciones para no pasar del límite de un paquete. */
+  static void upload(String speaker, List<Track> tracks) {
+    send("qbegin " + speaker);
+    for (int i = 0; i < tracks.size(); i += 10) {
+      JsonArray part = new JsonArray();
+      for (Track t : tracks.subList(i, Math.min(i + 10, tracks.size()))) part.add(t.json());
+      send("qadd " + part);
+    }
+    send("qend");
+  }
+
+  private static void stopAll() {
+    players.values().forEach(SpeakerPlayer::close);
+    players.clear();
   }
 
   @Override
@@ -51,108 +77,77 @@ public final class ParlanteClient implements ClientModInitializer {
     ClientTickEvents.END_CLIENT_TICK.register(
         client -> {
           if (client.player != null && !joined && ClientPlayNetworking.canSend(Message.ID)) {
-            send("hello");
+            send("hello " + PROTOCOL);
             joined = true;
           }
+          if (!players.isEmpty()) players.values().removeIf(p -> !p.tick(client));
         });
     ClientPlayConnectionEvents.DISCONNECT.register(
-        (handler, client) -> {
-          joined = false;
-          session++;
-          audio.clear();
+        (handler, client) ->
+            client.execute(
+                () -> {
+                  joined = false;
+                  stopAll();
+                }));
+    ClientLifecycleEvents.CLIENT_STOPPING.register(
+        client -> {
+          stopAll();
+          Resolver.shutdown();
         });
-    Thread.ofPlatform().daemon().name("ViciontParlante").start(this::listen);
     ClientPlayNetworking.registerGlobalReceiver(
         Message.ID,
         (msg, context) -> {
-          var client = context.client();
-          var bytes = msg.bytes();
-          if (bytes.length < 1) return;
-          if (bytes[0] == 1 && bytes.length == 2401) {
-            float gain =
-                client.options.getSoundVolume(SoundCategory.MASTER)
-                    * client.options.getSoundVolume(SoundCategory.MUSIC);
-            if (gain <= 0) return;
-            byte[] pcm = Arrays.copyOfRange(bytes, 1, bytes.length);
-            for (int i = 0; i < pcm.length; i += 2) {
-              int v = Math.round(((pcm[i] & 255) + (pcm[i + 1] << 8)) * gain);
-              pcm[i] = (byte) v;
-              pcm[i + 1] = (byte) (v >> 8);
-            }
-            if (!audio.offer(pcm)) {
-              audio.poll();
-              audio.offer(pcm);
-            }
-            return;
-          }
-          if (bytes[0] == 4) {
-            if (client.currentScreen instanceof PlayerScreen) client.setScreen(null);
-            return;
-          }
-          if (bytes[0] != 2 && bytes[0] != 3) return;
           try {
-            var state =
-                JsonParser.parseString(
-                        new String(bytes, 1, bytes.length - 1, StandardCharsets.UTF_8))
-                    .getAsJsonObject();
-            if (bytes[0] == 2 && !(client.currentScreen instanceof PlayerScreen))
-              client.setScreen(new PlayerScreen());
-            if (client.currentScreen instanceof PlayerScreen screen)
-              screen.update(state, unavailable);
+            receive(context.client(), msg.bytes());
           } catch (RuntimeException ignored) {
+            // Un mensaje mal formado del servidor nunca debe cerrar el juego.
           }
         });
   }
 
-  private static volatile float[] levels = new float[16];
-  private static volatile long sampled;
-
-  static float band(int index) {
-    return System.nanoTime() - sampled < 200_000_000L ? levels[index] : 0;
-  }
-
-  // Goertzel on a 50 ms frame of the local 24 kHz mono mix.
-  private static void spectrum(byte[] pcm) {
-    float[] next = new float[levels.length];
-    for (int i = 0; i < next.length; i++) {
-      double coefficient = 2 * Math.cos(2 * Math.PI * 60 * Math.pow(1.39, i) / 24000);
-      double a = 0, b = 0;
-      for (int j = 0; j < pcm.length; j += 2) {
-        int sample = (pcm[j] & 255) + (pcm[j + 1] << 8);
-        double v = sample + coefficient * a - b;
-        b = a;
-        a = v;
+  private static void receive(MinecraftClient client, byte[] bytes) {
+    if (bytes.length < 1) return;
+    String text = new String(bytes, 1, bytes.length - 1, StandardCharsets.UTF_8);
+    switch (bytes[0]) {
+      case 2, 3 -> {
+        JsonObject state = JsonParser.parseString(text).getAsJsonObject();
+        if (bytes[0] == 2 && !(client.currentScreen instanceof PlayerScreen))
+          client.setScreen(new PlayerScreen());
+        if (client.currentScreen instanceof PlayerScreen screen) screen.update(state);
       }
-      double magnitude = Math.sqrt(Math.max(0, a * a + b * b - coefficient * a * b)) / 600;
-      next[i] = (float) Math.clamp(Math.log1p(magnitude / 14) / 5, levels[i] * 0.79, 1);
-    }
-    levels = next;
-    sampled = System.nanoTime();
-  }
-
-  private void listen() {
-    var format = new AudioFormat(24000, 16, 1, true, false);
-    while (true) {
-      try {
-        byte[] frame = audio.take();
-        int current = session;
-        try (var line = AudioSystem.getSourceDataLine(format)) {
-          line.open(format, 9600);
-          unavailable = false;
-          line.start();
-          while (current == session && frame != null) {
-            spectrum(frame);
-            line.write(frame, 0, frame.length);
-            frame = audio.poll(750, java.util.concurrent.TimeUnit.MILLISECONDS);
-          }
+      case 4 -> {
+        if (client.currentScreen instanceof PlayerScreen) client.setScreen(null);
+      }
+      case 5 -> sync(JsonParser.parseString(text).getAsJsonObject());
+      case 6 -> {
+        SpeakerPlayer p = player(text.strip());
+        if (p != null) {
+          p.close();
+          players.remove(p.id);
         }
-      } catch (InterruptedException e) {
-        return;
-      } catch (Exception e) {
-        unavailable = true;
-        audio.clear();
-        java.util.concurrent.locks.LockSupport.parkNanos(2_000_000_000L);
       }
+      default -> {}
     }
+  }
+
+  private static void sync(JsonObject o) {
+    UUID id = UUID.fromString(o.get("sp").getAsString());
+    Track track = Track.read(o, "");
+    if ((track.id().isEmpty() && track.title().isEmpty()) || track.seconds() <= 0) return;
+    Track next = o.has("nd") ? Track.read(o, "n") : null;
+    var state =
+        new SpeakerPlayer.Sync(
+            o.get("n").getAsInt(),
+            track,
+            next,
+            o.get("t").getAsLong(),
+            o.get("p").getAsBoolean(),
+            System.nanoTime(),
+            o.get("x").getAsDouble(),
+            o.get("y").getAsDouble(),
+            o.get("z").getAsDouble(),
+            o.get("r").getAsInt(),
+            o.get("v").getAsInt());
+    players.computeIfAbsent(id, SpeakerPlayer::new).accept(state);
   }
 }

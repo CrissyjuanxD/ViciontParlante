@@ -1,0 +1,54 @@
+package viciont;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import java.util.regex.Pattern;
+
+/**
+ * Una canción de la cola. {@code id} es un vídeo de YouTube o queda vacío para una canción de
+ * Spotify, que cada cliente busca en YouTube por título y artista. {@code image} es el código
+ * de una portada de i.scdn.co.
+ */
+record Track(String id, String title, String artist, int seconds, String image) {
+  static final Pattern ID = Pattern.compile("[A-Za-z0-9_-]{11}");
+  static final Pattern IMAGE = Pattern.compile("[0-9a-f]{16,64}");
+
+  Track {
+    if (!ID.matcher(id).matches()) id = "";
+    if (!IMAGE.matcher(image).matches()) image = "";
+    title = clean(title, 80);
+    artist = clean(artist, 80);
+  }
+
+  static String clean(String value, int max) {
+    String text = value == null ? "" : value.replace(' ', ' ').replaceAll("[\\p{Cntrl}§]", "").strip();
+    if (text.codePointCount(0, text.length()) <= max) return text;
+    return text.substring(0, text.offsetByCodePoints(0, max)).strip();
+  }
+
+  private static String text(JsonObject o, String key) {
+    JsonElement e = o.get(key);
+    return e != null && e.isJsonPrimitive() ? e.getAsString() : "";
+  }
+
+  /** Lee la canción que envía el servidor en la sincronización. */
+  static Track read(JsonObject o, String prefix) {
+    int seconds = o.has(prefix + "d") ? o.get(prefix + "d").getAsInt() : 0;
+    return new Track(text(o, prefix + "id"), text(o, prefix + "ti"), text(o, prefix + "ar"), seconds, "");
+  }
+
+  JsonObject json() {
+    JsonObject o = new JsonObject();
+    if (!id.isEmpty()) o.addProperty("id", id);
+    o.addProperty("t", title);
+    o.addProperty("a", artist);
+    o.addProperty("s", seconds);
+    if (!image.isEmpty()) o.addProperty("i", image);
+    return o;
+  }
+
+  /** Texto de búsqueda en YouTube para canciones sin vídeo o con el vídeo bloqueado. */
+  String query() {
+    return (title + " " + artist.split("\\s*,\\s*")[0] + " audio").strip();
+  }
+}

@@ -29,7 +29,8 @@ final class PlayerScreen extends Screen {
   private final List<Hit> hits = new ArrayList<>();
   private TextFieldWidget field;
   private JsonObject state = new JsonObject();
-  private boolean art, unavailable;
+  private boolean art, searching;
+  private String cover = "", notice;
   private int x, y, mx, my;
 
   PlayerScreen() {
@@ -64,29 +65,47 @@ final class PlayerScreen extends Screen {
     setInitialFocus(field);
   }
 
-  void update(JsonObject state, boolean unavailable) {
+  void update(JsonObject state) {
     this.state = state;
-    this.unavailable = unavailable;
     field.setEditable(on("edit"));
-    if (state.has("cover")) {
-      clearArt();
-      if (!str("cover").isEmpty()) {
-        try {
-          byte[] png = Base64.getDecoder().decode(str("cover"));
-          var header = java.nio.ByteBuffer.wrap(png);
-          if (png.length < 24
-              || header.getLong() != 0x89504e470d0a1a0aL
-              || header.getInt(16) != 72
-              || header.getInt(20) != 72) return;
-          client
-              .getTextureManager()
-              .registerTexture(
-                  COVER, new NativeImageBackedTexture(() -> "Portada", NativeImage.read(png)));
-          art = true;
-        } catch (Exception ignored) {
-        }
-      }
-    }
+    refreshCover();
+  }
+
+  private SpeakerPlayer speaker() {
+    return ParlanteClient.player(str("sp"));
+  }
+
+  /** La portada se descarga en este PC: Spotify si la hay, si no la miniatura del vídeo. */
+  private void refreshCover() {
+    String video = str("vid");
+    SpeakerPlayer speaker = speaker();
+    if (video.isEmpty() && speaker != null) video = speaker.videoId();
+    String url = num("size") == 0 ? "" : Covers.url(str("img"), video);
+    if (url.equals(cover)) return;
+    cover = url;
+    clearArt();
+    if (url.isEmpty()) return;
+    Covers.load(url)
+        .thenAccept(
+            pixels ->
+                client.execute(
+                    () -> {
+                      if (!url.equals(cover) || client.currentScreen != this) return;
+                      NativeImage image = new NativeImage(Covers.SIZE, Covers.SIZE, false);
+                      for (int py = 0; py < Covers.SIZE; py++)
+                        for (int px = 0; px < Covers.SIZE; px++)
+                          image.setColorArgb(px, py, pixels[py * Covers.SIZE + px]);
+                      clearArt();
+                      client
+                          .getTextureManager()
+                          .registerTexture(COVER, new NativeImageBackedTexture(() -> "Portada", image));
+                      art = true;
+                    }));
+  }
+
+  @Override
+  public void tick() {
+    if (str("vid").isEmpty()) refreshCover();
   }
 
   private void clearArt() {
@@ -106,11 +125,30 @@ final class PlayerScreen extends Screen {
     return false;
   }
 
+  /** El enlace se resuelve en este PC y el servidor solo recibe la cola resultante. */
   private void load() {
-    if (on("edit") && !field.getText().isBlank()) {
-      ParlanteClient.send("load " + field.getText().strip());
-      setFocused(null);
-    }
+    String link = field.getText().strip();
+    String target = str("sp");
+    if (!on("edit") || link.isEmpty() || searching || target.isEmpty()) return;
+    setFocused(null);
+    searching = true;
+    notice = "Buscando música…";
+    ParlanteClient.send("searching");
+    Resolver.get()
+        .resolveLink(link)
+        .whenComplete(
+            (tracks, error) ->
+                client.execute(
+                    () -> {
+                      searching = false;
+                      if (error != null || tracks.isEmpty()) {
+                        notice = error != null ? Resolver.describe(error) : "Sin canciones públicas";
+                        ParlanteClient.send("searchfail");
+                        return;
+                      }
+                      notice = null;
+                      ParlanteClient.upload(target, tracks);
+                    }));
   }
 
   @Override
@@ -229,15 +267,15 @@ final class PlayerScreen extends Screen {
       c.drawTexture(RenderPipelines.GUI_TEXTURED, COVER, x + 16, y + 54, 0f, 0f, 60, 60, 60, 60);
     label(c, num("size") == 0 ? "Tu música" : str("title"), 82, 55, WHITE, 117);
     label(c, str("artist"), 82, 67, GRAY, 117);
-    label(
-        c,
-        unavailable ? "Sin salida de audio" : str("status"),
-        82,
-        78,
-        unavailable ? 0xffff8686 : LILAC,
-        117);
+    SpeakerPlayer speaker = speaker();
+    String local = speaker != null && on("playing") ? speaker.status() : null;
+    String status = notice != null ? notice : local != null ? local : str("status");
+    boolean problem =
+        !searching && status != null && !status.endsWith("…") && !status.equals(str("status"))
+            && !status.equals("Reproduciendo");
+    label(c, status, 82, 78, problem ? 0xffff8686 : LILAC, 117);
     for (int i = 0; i < 16; i++) {
-      int bars = on("playing") ? Math.round(4 * ParlanteClient.band(i)) : 0;
+      int bars = on("playing") && speaker != null ? Math.round(4 * speaker.band(i)) : 0;
       for (int j = 0; j < 4; j++)
         rect(c, 82 + 7 * i, 99 - 3 * j, 5, 2, j >= bars ? 0xff262c33 : j == 3 ? PINK : LILAC);
     }
@@ -314,7 +352,7 @@ final class PlayerScreen extends Screen {
     boolean loadHot = area(251, 23, 52, 21, on("edit"), i -> load());
     rect(c, 253, 25, 48, 16, loadHot ? 0xff593d73 : 0xff39294f);
     rect(c, 254, 25, 46, 1, loadHot ? WHITE : LILAC);
-    label(c, on("edit") ? "Cargar" : "Oyente", 259, 30, LILAC, 41);
+    label(c, searching ? "…" : on("edit") ? "Cargar" : "Oyente", 259, 30, LILAC, 41);
     display(c);
     key(c, 35, "prev");
     key(c, 63, "seek " + Math.max(0, num("time") - 10));

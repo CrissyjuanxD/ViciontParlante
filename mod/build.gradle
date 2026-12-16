@@ -6,6 +6,30 @@ plugins {
 version = project.mod_version
 group = project.maven_group
 
+base {
+	archivesName = 'ViciontParlante-Fabric'
+}
+
+repositories {
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = 'Lavalink'
+				url = 'https://maven.lavalink.dev/releases'
+			}
+		}
+		filter {
+			includeGroup 'dev.arbjerg'
+			includeGroup 'dev.lavalink.youtube'
+		}
+	}
+	mavenCentral()
+}
+
+configurations {
+	natives
+}
+
 
 loom {
 	splitEnvironmentSourceSets()
@@ -24,6 +48,31 @@ dependencies {
 	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	// LavaPlayer y YouTube Source van dentro del JAR del mod: cada jugador reproduce el audio en su PC.
+	// Minecraft ya trae slf4j, commons-io, commons-codec y gson, así que no se incluyen.
+	[
+		"dev.arbjerg:lavaplayer:${project.lavaplayer_version}",
+		"dev.arbjerg:lava-common:${project.lavaplayer_version}",
+		"dev.lavalink.youtube:v2:${project.youtube_source_version}",
+		"dev.lavalink.youtube:common:${project.youtube_source_version}",
+		"org.apache.httpcomponents:httpclient:4.5.14",
+		"org.apache.httpcomponents:httpcore:4.4.16",
+		"commons-logging:commons-logging:1.2",
+		"com.fasterxml.jackson.core:jackson-core:2.15.2",
+		"com.fasterxml.jackson.core:jackson-databind:2.15.2",
+		"com.fasterxml.jackson.core:jackson-annotations:2.15.2",
+		"org.jsoup:jsoup:1.16.1",
+		"net.iharder:base64:2.3.9",
+		"org.json:json:20240303",
+		"org.mozilla:rhino:1.7.15",
+		"org.mozilla:rhino-engine:1.7.15",
+		"com.grack:nanojson:1.7",
+	].each { dep ->
+		implementation(dep) { transitive = false }
+		include(dep)
+	}
+	natives "dev.arbjerg:lavaplayer-natives:${project.lavaplayer_version}"
 }
 
 processResources {
@@ -34,6 +83,20 @@ processResources {
 		expand "version": version
 	}
 }
+
+// Decodificadores nativos de LavaPlayer para Windows x64, macOS (Intel y Apple) y Linux x64/ARM64.
+// Se copian como recursos para que estén tanto en el JAR como al probar con runClient.
+def extractNatives = tasks.register('extractNatives', Sync) {
+	from({ configurations.natives.collect { zipTree(it) } }) {
+		include 'natives/win-x86-64/**'
+		include 'natives/darwin/**'
+		include 'natives/linux-x86-64/**'
+		include 'natives/linux-aarch64/**'
+	}
+	into layout.buildDirectory.dir('generated/natives')
+}
+
+sourceSets.client.resources.srcDir(extractNatives)
 
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 21

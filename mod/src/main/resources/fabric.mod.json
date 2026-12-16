@@ -1,6 +1,15 @@
 {
- "schemaVersion": 1, "id": "viciontparlante", "name": "ViciontParlante",
- "version": "${version}", "environment": "client",
- "entrypoints": {"client":["viciont.ParlanteClient"]},
- "depends":{"fabricloader":">=0.19.3","fabric-api":"*","minecraft":"1.21.11","java":">=21"}
+  "schemaVersion": 1,
+  "id": "viciontparlante",
+  "name": "ViciontParlante",
+  "description": "Música compartida del Parlante de OneBlock. El audio de YouTube y Spotify se reproduce en tu PC y suena en 3D desde el parlante.",
+  "version": "${version}",
+  "environment": "client",
+  "entrypoints": {"client": ["viciont.ParlanteClient"]},
+  "depends": {
+    "fabricloader": ">=0.19.3",
+    "fabric-api": "*",
+    "minecraft": "1.21.11",
+    "java": ">=21"
+  }
 }

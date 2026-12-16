@@ -1,12 +1,13 @@
 name: ViciontParlante
-version: 1.3.0
+version: '${project.version}'
 main: viciont.Parlante
 api-version: '1.21.11'
 depend: [OneBlockPlugin]
+description: Música compartida en el Parlante de OneBlock. El audio se reproduce en cada cliente con el mod.
 permissions:
   viciontparlante.admin:
     default: op
 commands:
   parlanteestado:
-    description: Muestra el motor de audio, los parlantes activos y el último error
+    description: Muestra los parlantes activos y los jugadores con el mod
     permission: viciontparlante.admin
