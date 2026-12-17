@@ -33,6 +33,22 @@ final class Media {
     return mrl;
   }
 
+  private static boolean warmed;
+
+  /**
+   * La primera vez en cada sesión, WaterMedia comprueba si hay un yt-dlp nuevo y el sistema tiene
+   * que arrancarlo en frío (en Windows se descomprime y el antivirus lo revisa). Se hace al abrir
+   * el parlante, mientras el jugador pega el enlace, para que su canción no pague esa espera.
+   */
+  static synchronized void warmUp() {
+    if (warmed) return;
+    warmed = true;
+    try {
+      PlayerAPI.mrl(URI.create("https://www.youtube.com/watch?v=jNQXAC9IVRw"));
+    } catch (RuntimeException | LinkageError ignored) {
+    }
+  }
+
   /** Empieza a resolver un enlace en segundo plano, para que la siguiente canción entre al momento. */
   static void preload(URI uri) {
     PlayerAPI.mrl(uri);

@@ -188,8 +188,11 @@ final class SpeakerPlayer {
    * tick cuál está listo y con el primero se abre el reproductor, como hace ViciontMedia.
    */
   private final class Session {
-    /** Si un enlace tarda más que esto, se pide también el siguiente y gana el que llegue antes. */
-    private static final long HEDGE_NS = 4_500_000_000L;
+    /**
+     * Canciones de Spotify: si una versión tarda más que esto, se pide también la siguiente y gana
+     * la que llegue antes. Nunca con un enlace de YouTube concreto: sonaría otro vídeo.
+     */
+    private static final long HEDGE_NS = 6_000_000_000L;
     /** Un enlace que WaterMedia no resuelve en este tiempo se da por perdido. */
     private static final long RESOLVE_NS = 20_000_000_000L;
     /** Desde que hay enlace hasta que el audio está abierto. */
@@ -219,6 +222,9 @@ final class SpeakerPlayer {
     MediaPlayer player;
     private boolean readySent, played, opened, retried;
     private long createdAt;
+    /** Tiempos para el registro: cuándo empezó a cargar y cuánto tardó en tener enlace. */
+    private final long bornAt = System.nanoTime();
+    private long linkMs = -1;
     private ALEngine engine;
     // Vigilancia: el audio debe sonar y avanzar mientras el servidor dice que suena.
     private long lastTime = -1, movedAt, silentSince, stalledSince, nudgedAt;
@@ -287,6 +293,8 @@ final class SpeakerPlayer {
       MRL mrl = PlayerAPI.mrl(options.get(i));
       if (fresh || mrl.status().regenerable()) mrl = mrl.reload();
       attempts.add(new Attempt(i, mrl));
+      if (player == null && !status.startsWith("Probando") && !status.startsWith("Reintentando")
+          && !status.startsWith("Reconectando")) status = "Preparando audio…";
       launchedAt = System.nanoTime();
       if (i >= next) next = i + 1;
     }
@@ -334,6 +342,9 @@ final class SpeakerPlayer {
       if (!opened && (now == MediaPlayer.Status.PLAYING || now == MediaPlayer.Status.PAUSED)) {
         opened = true;
         retried = false;
+        LOG.info("«{}» lista en {} ms (enlace de WaterMedia en {} ms, apertura del audio en {} ms)",
+            track.title(), (System.nanoTime() - bornAt) / 1_000_000, linkMs,
+            (System.nanoTime() - createdAt) / 1_000_000);
       }
       // Tarda en abrir: la siguiente opción se va resolviendo por si hace falta.
       if (!opened && !spare && System.nanoTime() - createdAt > SPARE_NS) {
@@ -391,9 +402,10 @@ final class SpeakerPlayer {
       }
       list = options;
       boolean more = next < list.size();
-      // El vídeo exacto tarda o falla: se busca a la vez otra versión de la misma canción.
-      boolean slow = !attempts.isEmpty() && t - launchedAt > HEDGE_NS;
-      if (!extended && !track.id().isEmpty() && !more && (slow || attempts.isEmpty())) {
+      boolean searched = track.id().isEmpty() && track.url().isEmpty();
+      boolean slow = searched && !attempts.isEmpty() && t - launchedAt > HEDGE_NS;
+      // El vídeo exacto no se puede reproducir: se busca otra versión de la misma canción.
+      if (!extended && !track.id().isEmpty() && !more && attempts.isEmpty()) {
         extended = true;
         search(true);
       }
@@ -418,6 +430,7 @@ final class SpeakerPlayer {
       attempts.clear();
       current = a.index;
       justResolved = !a.cached || a.reloaded;
+      if (linkMs < 0) linkMs = (System.nanoTime() - bornAt) / 1_000_000;
       spare = false;
       videoId = idOf(options.get(a.index));
       // Correcciones solo cuando de verdad se nota: cada salto corta el audio un instante.

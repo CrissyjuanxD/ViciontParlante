@@ -4,7 +4,7 @@ Música compartida desde el mueble Parlante de OneBlockPlugin para Minecraft Jav
 
 ![Vista previa del parlante con una cola de ejemplo](docs/Parlante.png)
 
-## Cómo funciona (versión 2.4.0)
+## Cómo funciona (versión 2.4.1)
 
 YouTube bloquea las IP de servidores y hostings: desde ahí pide «iniciar sesión» o «confirmar que no eres un bot» casi siempre. Por eso las versiones 1.x, que descargaban el audio en el servidor, fallaban.
 
@@ -24,8 +24,10 @@ Desde la 2.2.0 el mod **no incluye ningún reproductor, librería nativa (DLL) n
 - La canción **no empieza hasta que el audio está listo**: mientras carga, el tiempo y la barra quedan en 0:00 y luego arranca desde el principio para todos. Empieza en cuanto el primer jugador cercano la tiene lista; si nadie responde en 30 s, empieza igual.
 - WaterMedia empieza a preparar el audio mientras el mod lee el título y la duración del enlace, así que la primera canción entra antes.
 - En una cola, **la siguiente canción se abre 25 segundos antes** de que acabe la actual (en pausa y sin sonido), y el cambio de canción es inmediato. Solo hay una canción preparada a la vez.
-- Para las canciones de Spotify se buscan varias versiones en YouTube. Si la primera tarda más de 4,5 s, se pide también la segunda y suena la que llegue antes. Si una versión falla, se pasa a la siguiente sin esperar; si el audio no abre en 7 s, también.
+- Para las canciones de Spotify se buscan varias versiones en YouTube. Si la primera tarda más de 6 s, se pide también la segunda y suena la que llegue antes. Con un enlace de YouTube concreto no se hace: solo se busca otra versión si ese vídeo no se puede reproducir. Si una versión falla, se pasa a la siguiente sin esperar; si el audio no abre en 7 s, también.
 - **Si nadie cerca puede reproducir una canción, el parlante pasa solo a la siguiente** (avisa en la barra de acción). Tras 5 canciones seguidas que no se pueden reproducir, o si era la última de la lista, se para con «No se pudo reproducir» en lugar de quedarse en rojo sin avanzar. Si otros jugadores sí la oyen, tu mod lo vuelve a intentar a los 20 s.
+- **La primera canción de cada sesión tarda más** porque WaterMedia comprueba si hay un yt-dlp nuevo y el sistema tiene que arrancarlo en frío (en Windows además se descomprime y el antivirus lo revisa). Desde la 2.4.1 ese arranque se hace al abrir el parlante, mientras pegas el enlace.
+- En la pantalla se ve en qué paso va: «Buscando canción…» (solo las de Spotify, menos de un segundo), «Preparando audio…» (WaterMedia saca el enlace del audio con yt-dlp) y «Cargando audio…» (se abre el audio).
 - Ya no hay «cortes raros» al sincronizar: antes el mod corregía cualquier desfase de más de 0,3 s saltando en la canción, y cada salto se oía como un corte. Ahora solo corrige si el desfase pasa de 2 s.
 - Si el audio se queda en silencio mientras debería sonar (por un tirón del juego, de la red o de OpenAL), el mod lo detecta y lo reanuda solo en un par de segundos; si vuelve a pasar enseguida, reabre el audio en el mismo punto.
 - Al entrar al servidor, reconectarte o cambiar de servidor con un proxy, el mod vuelve a presentarse solo. Si estás cerca de un parlante que suena, oyes la canción por donde va sin tocar nada.
@@ -40,11 +42,11 @@ WaterMedia tiene su propia caché de red: guarda en la carpeta temporal del sist
 
 ## Instalación
 
-1. **Servidor:** apaga el servidor. Usa Java 21, Paper 1.21.11 y OneBlockPlugin. Retira el JAR anterior de ViciontParlante y coloca **ViciontParlante-Paper-2.4.0.jar** en `plugins/`. Se respeta `plugins/ViciontParlante/config.yml`.
+1. **Servidor:** apaga el servidor. Usa Java 21, Paper 1.21.11 y OneBlockPlugin. Retira el JAR anterior de ViciontParlante y coloca **ViciontParlante-Paper-2.4.1.jar** en `plugins/`. Se respeta `plugins/ViciontParlante/config.yml`.
 2. **Jugadores:** cada jugador que quiera escuchar necesita, en `mods/`:
    - Fabric Loader 0.19.3 o posterior y Fabric API para 1.21.11.
    - **[WaterMedia](https://modrinth.com/mod/watermedia) 3.x** con sus binarios (*WaterMedia Binaries*). Si ya tienes un mod de vídeo que usa WaterMedia, ya lo tienes.
-   - **ViciontParlante-Fabric-2.4.0.jar**. Retira las versiones anteriores: el servidor avisa si alguien entra con una que no es compatible.
+   - **ViciontParlante-Fabric-2.4.1.jar**. Retira las versiones anteriores: el servidor avisa si alguien entra con una que no es compatible.
 
 Si vienes de 1.2.x o 1.3.x: la carpeta `plugins/ViciontParlante/bin/` y el archivo `youtube-cookies.txt` ya no se usan. Si subiste cookies, retíralas del hosting y cierra esa sesión desde tu cuenta.
 
@@ -63,6 +65,12 @@ Haz clic derecho sobre un Parlante de la tienda de muebles. Pega un enlace y pul
 - Cada jugador tiene su propio control **Viciont Parlante** en *Opciones → Música y sonidos* para subir o bajar el volumen de los parlantes sin tocar el resto de sonidos.
 
 ## Diagnóstico
+
+Cada canción deja en `logs/latest.log` del cliente una línea como esta, que dice dónde se fue el tiempo:
+
+```
+«Título» lista en 5221 ms (enlace de WaterMedia en 3276 ms, apertura del audio en 1944 ms)
+```
 
 Comando de administración (permiso `viciontparlante.admin`, OP por defecto; también desde la consola):
 
@@ -84,5 +92,5 @@ En la pantalla del parlante aparece en rojo el motivo si un jugador no puede rep
 
 Con JDK 21:
 
-- Plugin: `mvn clean package` en `plugin/` → `target/ViciontParlante-Paper-2.4.0.jar`.
-- Mod: `./gradlew build` (o `gradlew.bat build`) en `mod/` → `build/libs/ViciontParlante-Fabric-2.4.0.jar` (no el que termina en `-sources`).
+- Plugin: `mvn clean package` en `plugin/` → `target/ViciontParlante-Paper-2.4.1.jar`.
+- Mod: `./gradlew build` (o `gradlew.bat build`) en `mod/` → `build/libs/ViciontParlante-Fabric-2.4.1.jar` (no el que termina en `-sources`).

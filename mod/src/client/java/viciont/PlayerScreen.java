@@ -44,6 +44,7 @@ final class PlayerScreen extends Screen {
 
   PlayerScreen() {
     super(Text.literal("ViciontParlante"));
+    Media.warmUp();
   }
 
   private String str(String k) {
