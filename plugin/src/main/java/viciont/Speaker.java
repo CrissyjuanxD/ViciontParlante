@@ -10,7 +10,7 @@ import org.bukkit.entity.ItemDisplay;
  */
 final class Speaker {
   /** Si ningún cliente avisa de que tiene la canción cargada, empieza igualmente tras este tiempo. */
-  static final long LOAD_TIMEOUT = 20_000;
+  static final long LOAD_TIMEOUT = 30_000;
 
   final UUID id;
   final ItemDisplay display;
@@ -21,6 +21,10 @@ final class Speaker {
   final Deque<Integer> history = new ArrayDeque<>();
   /** Jugadores que reciben la sincronización de este parlante. */
   final Set<UUID> listeners = new HashSet<>();
+  /** Oyentes que no pudieron reproducir la canción actual. Si son todos, se salta. */
+  final Set<UUID> failed = new HashSet<>();
+  /** Canciones seguidas que nadie pudo reproducir: a la quinta se para, para no recorrer toda la cola. */
+  int failStreak;
 
   int radius, volume, index, serial, session;
   /** La canción está parada en 0 hasta que algún cliente la tiene cargada. */
@@ -56,6 +60,7 @@ final class Speaker {
     active = true;
     paused = false;
     session++;
+    failed.clear();
     loading = offsetMs <= 0;
     loadingSince = now;
     anchor = now - Math.max(0, offsetMs);
@@ -76,6 +81,7 @@ final class Speaker {
   /** Un cliente ya tiene la canción lista: empieza para todos desde el principio. */
   void ready(int session, long now) {
     if (!active || !loading || session != this.session) return;
+    failStreak = 0;
     loading = false;
     anchor = now + 250; // margen para que el aviso llegue a todos los clientes a la vez
     if (paused) pausedAt = 0;
@@ -112,6 +118,22 @@ final class Speaker {
     if (paused) pausedAt = ms;
     else anchor = now - ms;
     changed();
+  }
+
+  /**
+   * Un oyente no consigue reproducir la canción. Devuelve true si ya ninguno cercano puede y se
+   * pasó a la siguiente (o se paró tras varias seguidas).
+   */
+  boolean failed(UUID player, int session, long now) {
+    if (!active || session != this.session || !listeners.contains(player)) return false;
+    failed.add(player);
+    if (!failed.containsAll(listeners)) return false;
+    boolean last = list.size() == 1 || (!shuffle && index + 1 >= list.size());
+    if (++failStreak >= 5 || last) {
+      failStreak = 0;
+      halt("No se pudo reproducir");
+    } else next(true, now);
+    return true;
   }
 
   void halt(String status) {

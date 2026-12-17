@@ -3,6 +3,8 @@ package viciont;
 import com.google.gson.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
@@ -19,7 +21,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
   static final int PROTOCOL = 4;
-  static final String MOD = "ViciontParlante-Fabric-2.3.1.jar";
+  static final String MOD = "ViciontParlante-Fabric-2.4.0.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
@@ -283,6 +285,10 @@ public final class Parlante extends JavaPlugin implements Listener {
       ready(p, arg);
       return;
     }
+    if (name.equals("fail")) {
+      fail(p, arg);
+      return;
+    }
     if (name.startsWith("q")) {
       upload(p, name, arg);
       return;
@@ -418,6 +424,29 @@ public final class Parlante extends JavaPlugin implements Listener {
         sync(s, now);
         refresh(s);
       }
+    } catch (IllegalArgumentException ignored) {
+    }
+  }
+
+  /** «fail <parlante> <sesión>»: ese jugador no puede reproducir la canción; si nadie puede, se salta. */
+  private void fail(Player p, String arg) {
+    String[] parts = arg.split(" ");
+    if (parts.length != 2) return;
+    try {
+      Speaker s = speakers.get(UUID.fromString(parts[0]));
+      if (s == null) return;
+      Track song = s.current();
+      long now = System.currentTimeMillis();
+      if (!s.failed(p.getUniqueId(), Integer.parseInt(parts[1]), now)) return;
+      Component note =
+          Component.text("No se pudo reproducir «" + (song == null ? "?" : song.title()) + "»"
+              + (s.active ? ", pasando a la siguiente" : ""), TextColor.color(0xffa8a8));
+      for (UUID id : s.listeners) {
+        Player l = Bukkit.getPlayer(id);
+        if (l != null) l.sendActionBar(note);
+      }
+      sync(s, now);
+      refresh(s);
     } catch (IllegalArgumentException ignored) {
     }
   }

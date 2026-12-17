@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory;
 import org.watermedia.api.player.ALEngine;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
+import org.watermedia.api.player.PlayerAPI;
 
 /**
  * Un parlante que este cliente oye. WaterMedia reproduce el audio y sigue el reloj del servidor:
@@ -51,6 +52,9 @@ final class SpeakerPlayer {
   private boolean dirty;
   private int failedSession = Integer.MIN_VALUE;
   private String failure = "";
+  /** Si la canción sigue sonando para otros, aquí se vuelve a intentar una vez pasado este momento. */
+  private long retryAt;
+  private boolean retriedFailure;
 
   SpeakerPlayer(UUID id) {
     this.id = id;
@@ -64,6 +68,7 @@ final class SpeakerPlayer {
     boolean other = old == null || old.session() != next.session() || !old.track().equals(next.track());
     if (other) {
       failedSession = Integer.MIN_VALUE;
+      retriedFailure = false;
       restart();
     } else if (session == null && failedSession != next.session()) restart();
     if (next.next() != null && (old == null || !next.next().equals(old.next())))
@@ -85,7 +90,6 @@ final class SpeakerPlayer {
     }
     if (warm != null) warm.close();
     session = new Session(s.session(), s.track(), false);
-    session.load(0);
   }
 
   /** Abre la siguiente canción poco antes de que acabe la actual; la descarta si la cola cambia. */
@@ -101,7 +105,6 @@ final class SpeakerPlayer {
       return;
     if (next.equals(s.track()) || s.track().seconds() * 1000L - s.expected() > WARM_MS) return;
     upcoming = new Session(-1, next, true);
-    upcoming.load(0);
   }
 
   /** Devuelve false cuando el servidor dejó de enviar este parlante. */
@@ -113,12 +116,25 @@ final class SpeakerPlayer {
     warmNext();
     if (upcoming != null) upcoming.tick();
     Session s = session;
-    if (s == null) return true;
+    Sync current = sync;
+    if (s == null) {
+      // Otros jugadores sí la oyen (el servidor la reproduce): un segundo intento al rato.
+      if (current != null && failedSession == current.session() && !retriedFailure && !current.loading()
+          && System.nanoTime() > retryAt) {
+        retriedFailure = true;
+        failedSession = Integer.MIN_VALUE;
+        restart();
+      }
+      return true;
+    }
     if (s.failed) {
       failure = s.status;
       failedSession = s.id;
+      retryAt = System.nanoTime() + 20_000_000_000L;
       s.close();
       session = null;
+      // El servidor salta la canción si nadie cerca la puede reproducir.
+      ParlanteClient.send("fail " + id + " " + s.id);
       return true;
     }
     s.tick();
@@ -166,19 +182,40 @@ final class SpeakerPlayer {
     return s != null ? s.videoId : "";
   }
 
-  /** Una canción concreta en este parlante: sus enlaces posibles y el reproductor de WaterMedia. */
+  /**
+   * Una canción concreta en este parlante. Todo avanza en el hilo del juego sin bloquear nada: se
+   * piden a WaterMedia los enlaces posibles (que él resuelve en sus propios hilos), se mira en cada
+   * tick cuál está listo y con el primero se abre el reproductor, como hace ViciontMedia.
+   */
   private final class Session {
+    /** Si un enlace tarda más que esto, se pide también el siguiente y gana el que llegue antes. */
+    private static final long HEDGE_NS = 4_500_000_000L;
+    /** Un enlace que WaterMedia no resuelve en este tiempo se da por perdido. */
+    private static final long RESOLVE_NS = 20_000_000_000L;
+    /** Desde que hay enlace hasta que el audio está abierto. */
+    private static final long OPEN_NS = 7_000_000_000L;
+    /** Si el audio tarda en abrir, a partir de aquí se va resolviendo ya la siguiente opción. */
+    private static final long SPARE_NS = 3_000_000_000L;
+
     int id;
     final Track track;
     /** Abierta por adelantado: en pausa, sin volumen y sin seguir al servidor hasta que le toque. */
     private boolean warm;
     volatile boolean failed, closed;
-    volatile String status = "Cargando audio…";
+    volatile String status;
     volatile String videoId = "";
-    private volatile MRL pending;
-    private volatile List<URI> options = List.of();
+    /** Enlaces posibles, en orden. Null mientras se buscan. */
+    private volatile List<URI> options;
+    private volatile boolean searching;
     private volatile Exception first;
+    private boolean extended;
     private int next;
+    private final List<Attempt> attempts = new ArrayList<>(2);
+    private long launchedAt;
+    /** Opción con la que se abrió el reproductor actual. */
+    private int current = -1;
+    /** El enlace del reproductor actual se acaba de resolver: pedirlo otra vez no arreglaría nada. */
+    private boolean justResolved, spare;
     MediaPlayer player;
     private boolean readySent, played, opened, retried;
     private long createdAt;
@@ -186,10 +223,34 @@ final class SpeakerPlayer {
     // Vigilancia: el audio debe sonar y avanzar mientras el servidor dice que suena.
     private long lastTime = -1, movedAt, silentSince, stalledSince, nudgedAt;
 
+    /** Un enlace que WaterMedia está resolviendo. */
+    private static final class Attempt {
+      final int index;
+      MRL mrl;
+      final long started = System.nanoTime();
+      final boolean cached;
+      boolean reloaded;
+
+      Attempt(int index, MRL mrl) {
+        this.index = index;
+        this.mrl = mrl;
+        cached = mrl.status().loaded();
+      }
+    }
+
     Session(int id, Track track, boolean warm) {
       this.id = id;
       this.track = track;
       this.warm = warm;
+      boolean search = track.url().isEmpty() && track.id().isEmpty();
+      status = search ? "Buscando canción…" : "Cargando audio…";
+      if (!search) {
+        try {
+          options = Resolver.get().candidates(track); // sin red: el enlace ya se sabe
+        } catch (Exception e) {
+          options = List.of();
+        }
+      }
     }
 
     void adopt(int id) {
@@ -200,105 +261,53 @@ final class SpeakerPlayer {
       dirty = true;
     }
 
-    /** Busca en segundo plano el primer enlace que WaterMedia pueda resolver, desde {@code from}. */
-    void load(int from) {
-      load(from, false);
-    }
-
-    /** {@code fresh}: pide a WaterMedia enlaces nuevos para la primera opción (los anteriores fallaron). */
-    void load(int from, boolean fresh) {
+    /** Busca la canción en YouTube (solo las de Spotify), en segundo plano y una sola vez. */
+    private void search(boolean alternatives) {
+      if (searching) return;
+      searching = true;
       Resolver resolver = Resolver.get();
-      resolver.audio.execute(
+      resolver.workers.execute(
           () -> {
             try {
-              if (options.isEmpty()) options = resolver.candidates(track);
-              for (int i = from; i < options.size() && !closed; i++) {
-                try {
-                  MRL mrl = Media.resolve(options.get(i), 25_000, fresh && i == from, () -> closed);
-                  next = i + 1;
-                  videoId = idOf(options.get(i));
-                  pending = mrl;
-                  return;
-                } catch (InterruptedException e) {
-                  return;
-                } catch (Exception e) {
-                  if (first == null) first = e;
-                  LOG.info("No se pudo preparar {} ({}): {}", track.title(), options.get(i), Resolver.describe(e));
-                }
-              }
-              if (closed) return;
-              // El vídeo exacto no se puede reproducir en este PC: otra versión de la misma canción.
-              if (!track.id().isEmpty() && options.size() == 1) {
-                status = "Buscando otra versión…";
-                List<URI> more = new ArrayList<>(options);
-                try {
-                  more.addAll(resolver.alternatives(track));
-                } catch (Exception ignored) {
-                }
-                if (more.size() > options.size()) {
-                  int start = options.size();
-                  options = List.copyOf(more);
-                  load(start);
-                  return;
-                }
-              }
-              fail(first != null ? first : new java.io.IOException("Vídeo no disponible"));
+              List<URI> found = alternatives ? resolver.alternatives(track) : resolver.candidates(track);
+              List<URI> merged = new ArrayList<>(options == null ? List.of() : options);
+              for (URI uri : found) if (!merged.contains(uri)) merged.add(uri);
+              options = List.copyOf(merged);
             } catch (Exception e) {
-              fail(e);
+              if (first == null) first = e;
+              if (options == null) options = List.of();
+            } finally {
+              searching = false;
             }
           });
     }
 
-    private void fail(Exception e) {
-      if (closed) return;
-      status = Resolver.describe(e);
-      failed = true;
+    /** Pide a WaterMedia la opción {@code i}. Devuelve el enlace en caché si ya lo tiene. */
+    private void launch(int i, boolean fresh) {
+      MRL mrl = PlayerAPI.mrl(options.get(i));
+      if (fresh || mrl.status().regenerable()) mrl = mrl.reload();
+      attempts.add(new Attempt(i, mrl));
+      launchedAt = System.nanoTime();
+      if (i >= next) next = i + 1;
     }
 
-    /** Hilo del cliente: crea el reproductor cuando hay enlace, ajusta volumen y reloj. */
+    /** Hilo del cliente: avanza la carga, crea el reproductor, ajusta volumen y reloj. */
     void tick() {
-      MRL ready = pending;
-      if (ready != null && player == null) {
-        pending = null;
-        try {
-          player = Media.player(ready, e -> engine = e);
-          player.tolerance(300);
-          if (warm) {
-            player.volume(0);
-            player.startPaused();
-          }
-          createdAt = System.nanoTime();
-          readySent = false;
-          opened = false;
-          dirty = true;
-        } catch (Exception e) {
-          if (first == null) first = e;
-          load(next);
-          return;
-        }
-      }
+      if (closed) return;
+      if (player == null && !resolve()) return;
       if (player == null) return;
       Sync s = sync;
       if (player.error()) {
         Throwable cause = player.exception();
         if (first == null) first = cause instanceof Exception e ? e : new RuntimeException(cause);
-        release();
         LOG.info("Error de audio en {}: {}", track.title(), Resolver.describe(first));
-        if (!retried) {
-          retried = true;
-          status = "Reintentando…";
-          load(Math.max(0, next - 1), true);
-        } else {
-          retried = false;
-          status = "Probando otra fuente…";
-          load(next);
-        }
+        retry();
         return;
       }
       if (warm) {
         // Una canción preparada que no abre no ocupa memoria: se descarta y se cargará al llegar.
         if (!opened && player.status() == MediaPlayer.Status.PAUSED) opened = true;
-        if (!opened && System.nanoTime() - createdAt > 12_000_000_000L) {
+        if (!opened && System.nanoTime() - createdAt > OPEN_NS) {
           release();
           failed = true;
         }
@@ -326,24 +335,124 @@ final class SpeakerPlayer {
         opened = true;
         retried = false;
       }
-      // El audio no termina de abrir (pase lo que pase en el servidor): primero se piden enlaces
-      // nuevos para el mismo vídeo y después se prueba la siguiente opción.
-      if (!opened && System.nanoTime() - createdAt > 12_000_000_000L) {
+      // Tarda en abrir: la siguiente opción se va resolviendo por si hace falta.
+      if (!opened && !spare && System.nanoTime() - createdAt > SPARE_NS) {
+        spare = true;
+        List<URI> list = options;
+        if (list != null && next < list.size()) Media.preload(list.get(next));
+      }
+      // El audio no termina de abrir (pase lo que pase en el servidor).
+      if (!opened && System.nanoTime() - createdAt > OPEN_NS) {
         if (first == null) first = new java.util.concurrent.TimeoutException("tardó demasiado");
-        LOG.info("{} no termina de cargar ({}), se reintenta", track.title(), now);
-        release();
-        if (!retried) {
-          retried = true;
-          status = "Reintentando…";
-          load(Math.max(0, next - 1), true);
-        } else {
-          retried = false;
-          status = "Probando otra fuente…";
-          load(next);
-        }
+        LOG.info("{} no termina de abrir ({}), se reintenta", track.title(), now);
+        retry();
         return;
       }
       watch(s, now);
+    }
+
+    /**
+     * Mientras no hay reproductor: lanza y vigila las peticiones a WaterMedia. Devuelve false si no
+     * hay nada más que hacer en este tick.
+     */
+    private boolean resolve() {
+      List<URI> list = options;
+      if (list == null) {
+        search(false);
+        return false;
+      }
+      long t = System.nanoTime();
+      for (var it = attempts.iterator(); it.hasNext(); ) {
+        Attempt a = it.next();
+        MRL.Status st = a.mrl.status();
+        if (st == MRL.Status.FETCHING) {
+          if (t - a.started > RESOLVE_NS) {
+            if (first == null) first = new java.util.concurrent.TimeoutException("WaterMedia tardó demasiado");
+            LOG.info("{}: {} no responde", track.title(), options.get(a.index));
+            it.remove();
+          }
+          continue;
+        }
+        if (st.loaded() && a.mrl.sourceCount() > 0) {
+          if (open(a)) return true;
+          it.remove();
+          continue;
+        }
+        // Caducado mientras esperaba: se pide de nuevo una vez.
+        if (!st.failed() && !a.reloaded) {
+          a.reloaded = true;
+          a.mrl = a.mrl.reload();
+          continue;
+        }
+        Throwable cause = a.mrl.exception();
+        if (first == null) first = cause instanceof Exception e ? e : new java.io.IOException("Vídeo no disponible", cause);
+        LOG.info("No se pudo preparar {} ({}): {}", track.title(), options.get(a.index), Resolver.describe(first));
+        it.remove();
+      }
+      list = options;
+      boolean more = next < list.size();
+      // El vídeo exacto tarda o falla: se busca a la vez otra versión de la misma canción.
+      boolean slow = !attempts.isEmpty() && t - launchedAt > HEDGE_NS;
+      if (!extended && !track.id().isEmpty() && !more && (slow || attempts.isEmpty())) {
+        extended = true;
+        search(true);
+      }
+      if (more && (attempts.isEmpty() || (slow && attempts.size() < 2))) {
+        if (attempts.isEmpty() && next > 0) status = "Probando otra versión…";
+        launch(next, false);
+      }
+      if (attempts.isEmpty() && !more && !searching) {
+        fail(first != null ? first : new java.io.IOException("Vídeo no disponible"));
+      }
+      return false;
+    }
+
+    /** Abre el reproductor con un enlace ya resuelto. Las demás peticiones siguen en la caché de WaterMedia. */
+    private boolean open(Attempt a) {
+      try {
+        player = Media.player(a.mrl, e -> engine = e);
+      } catch (Exception e) {
+        if (first == null) first = e;
+        return false;
+      }
+      attempts.clear();
+      current = a.index;
+      justResolved = !a.cached || a.reloaded;
+      spare = false;
+      videoId = idOf(options.get(a.index));
+      // Correcciones solo cuando de verdad se nota: cada salto corta el audio un instante.
+      player.tolerance(2000);
+      if (warm) {
+        player.volume(0);
+        player.startPaused();
+      }
+      createdAt = System.nanoTime();
+      readySent = false;
+      opened = false;
+      dirty = true;
+      status = "Cargando audio…";
+      return true;
+    }
+
+    /** El reproductor falló o no abre: primero enlaces nuevos del mismo vídeo, luego la siguiente opción. */
+    private void retry() {
+      int index = current;
+      boolean fresh = justResolved;
+      release();
+      if (!retried && index >= 0 && !fresh) {
+        retried = true;
+        status = "Reintentando…";
+        launch(index, true);
+      } else {
+        retried = false;
+        status = "Probando otra versión…";
+      }
+    }
+
+    private void fail(Exception e) {
+      if (closed) return;
+      status = Resolver.describe(e);
+      failed = true;
     }
 
     /**
@@ -364,7 +473,7 @@ final class SpeakerPlayer {
           if (lastTime < 0 || time > lastTime) movedAt = t;
           lastTime = time;
         }
-        boolean frozen = t - movedAt > 2_000_000_000L;
+        boolean frozen = t - movedAt > 2_500_000_000L;
         boolean silent = engine != null && sourceStopped(engine);
         silentSince = !(frozen || silent) ? 0 : silentSince == 0 ? t : silentSince;
       }
@@ -372,8 +481,8 @@ final class SpeakerPlayer {
       boolean waiting = shouldPlay && played && now != MediaPlayer.Status.PLAYING && now != MediaPlayer.Status.PAUSED;
       stalledSince = !waiting ? 0 : stalledSince == 0 ? t : stalledSince;
 
-      boolean silentTooLong = silentSince != 0 && t - silentSince > 1_500_000_000L;
-      boolean stalledTooLong = stalledSince != 0 && t - stalledSince > 12_000_000_000L;
+      boolean silentTooLong = silentSince != 0 && t - silentSince > 2_500_000_000L;
+      boolean stalledTooLong = stalledSince != 0 && t - stalledSince > 10_000_000_000L;
       if (!silentTooLong && !stalledTooLong) return;
       silentSince = 0;
       stalledSince = 0;
@@ -384,22 +493,27 @@ final class SpeakerPlayer {
         return;
       }
       LOG.info("El audio de {} sigue sin sonar: se vuelve a abrir", track.title());
+      int index = current;
       nudgedAt = 0;
       played = false;
       release();
       status = "Reconectando audio…";
-      load(Math.max(0, next - 1), true);
+      if (index >= 0) launch(index, true);
     }
+
     private void release() {
       if (player != null) player.release();
       player = null;
+      current = -1;
     }
 
     void close() {
       closed = true;
+      attempts.clear();
       release();
     }
   }
+
 
   /** La fuente de OpenAL del reproductor no está sonando. Se consulta desde el hilo del juego. */
   private static boolean sourceStopped(ALEngine engine) {

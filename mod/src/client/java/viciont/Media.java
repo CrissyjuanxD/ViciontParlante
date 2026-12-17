@@ -8,6 +8,7 @@ import org.watermedia.api.player.ALEngine;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
 import org.watermedia.api.player.PlayerAPI;
+import org.watermedia.api.util.MediaQuality;
 
 /**
  * Todo el audio pasa por WaterMedia: él resuelve los enlaces (yt-dlp y po_token para YouTube) y los
@@ -16,25 +17,14 @@ import org.watermedia.api.player.PlayerAPI;
 final class Media {
   private Media() {}
 
-  /** Enlace ya resuelto por WaterMedia (lo guarda en caché unas horas). Bloquea hasta que termina. */
-  static MRL resolve(URI uri, long timeoutMs) throws Exception {
-    return resolve(uri, timeoutMs, false, () -> false);
-  }
-
   /**
-   * Igual, pero {@code fresh} pide a WaterMedia enlaces nuevos (los de YouTube caducan o dejan de
-   * responder) y {@code cancelled} corta la espera en cuanto la canción ya no hace falta.
+   * Enlace ya resuelto por WaterMedia (lo guarda en caché unas horas). Bloquea hasta que termina:
+   * solo para leer datos al añadir una canción, nunca para reproducir.
    */
-  static MRL resolve(URI uri, long timeoutMs, boolean fresh, java.util.function.BooleanSupplier cancelled)
-      throws Exception {
+  static MRL resolve(URI uri, long timeoutMs) throws Exception {
     MRL mrl = PlayerAPI.mrl(uri);
-    if (fresh || mrl.status().regenerable()) mrl = mrl.reload();
-    long until = System.nanoTime() + timeoutMs * 1_000_000L;
-    while (!mrl.await(250)) {
-      if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted())
-        throw new InterruptedException();
-      if (System.nanoTime() > until) throw new TimeoutException("WaterMedia tardó demasiado");
-    }
+    if (mrl.status().regenerable()) mrl = mrl.reload();
+    if (!mrl.await(timeoutMs)) throw new TimeoutException("WaterMedia tardó demasiado");
     if (!mrl.status().loaded() || mrl.sourceCount() == 0) {
       Throwable cause = mrl.exception();
       if (cause instanceof Exception e) throw e;
@@ -53,7 +43,13 @@ final class Media {
     return player(mrl, engine -> {});
   }
 
-  /** Igual, y entrega el motor de OpenAL para poder comprobar que de verdad está sonando. */
+  /**
+   * Igual, y entrega el motor de OpenAL para poder comprobar que de verdad está sonando.
+   *
+   * <p>Los vídeos de YouTube llegan con la imagen y el sonido por separado, y WaterMedia abre
+   * siempre la imagen como entrada principal aunque no se dibuje. Por defecto elige la de 1440p:
+   * pedir la más pequeña hace que abrir y adelantar sea más rápido y gaste mucha menos conexión.
+   */
   static MediaPlayer player(MRL mrl, Consumer<ALEngine> engine) throws IOException {
     MediaPlayer player =
         PlayerAPI.player(
@@ -65,6 +61,7 @@ final class Media {
               return created;
             });
     if (player == null) throw new IOException("WaterMedia no pudo abrir el audio");
+    player.quality(MediaQuality.LOWEST);
     return player;
   }
 
