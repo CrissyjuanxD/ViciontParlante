@@ -36,9 +36,15 @@ final class SpeakerPlayer {
       double y,
       double z,
       int radius,
-      int volume) {
+      int volume,
+      long length) {
     long expected() {
       return paused || loading ? position : position + (System.nanoTime() - received) / 1_000_000L;
+    }
+
+    /** Duración en ms: la real del audio si alguien la midió, o la de la ficha de la canción. */
+    long end() {
+      return length > 0 ? length : track.seconds() * 1000L;
     }
   }
 
@@ -79,7 +85,7 @@ final class SpeakerPlayer {
     if (session != null) session.close();
     session = null;
     Sync s = sync;
-    if (s == null || s.expected() >= s.track().seconds() * 1000L - 1000) return;
+    if (s == null || s.expected() >= s.end() - 1000) return;
     Session warm = upcoming;
     upcoming = null;
     if (warm != null && warm.track.equals(s.track()) && !warm.failed) {
@@ -103,7 +109,7 @@ final class SpeakerPlayer {
     Session current = session;
     if (next == null || upcoming != null || current == null || current.player == null || s.loading() || s.paused())
       return;
-    if (next.equals(s.track()) || s.track().seconds() * 1000L - s.expected() > WARM_MS) return;
+    if (next.equals(s.track()) || s.end() - s.expected() > WARM_MS) return;
     upcoming = new Session(-1, next, true);
   }
 
@@ -148,6 +154,15 @@ final class SpeakerPlayer {
     upcoming = null;
   }
 
+  /**
+   * Minecraft va a apagar su motor de sonido (F3+T, otros auriculares o al salir). Su OpenAL aún
+   * funciona, así que el audio se suelta ya, limpio; luego se vuelve a abrir en el sonido nuevo.
+   */
+  void soundStopping() {
+    if (session != null) session.suspend();
+    if (upcoming != null) upcoming.suspend();
+  }
+
   /** Volumen según la distancia: completo junto al parlante y nulo al llegar al radio. */
   float gain() {
     MinecraftClient client = MinecraftClient.getInstance();
@@ -155,7 +170,12 @@ final class SpeakerPlayer {
     if (client.player == null || s == null) return 0;
     double d = client.player.getEyePos().distanceTo(new Vec3d(s.x(), s.y(), s.z()));
     double r = Math.max(3, s.radius());
-    double g = d <= 1.5 ? 1 : Math.clamp(1 - (d - 1.5) / (r - 1.5), 0, 1);
+    // El oído nota los cambios de volumen en proporción, no en cantidad: con una bajada en línea
+    // recta, al 90 % del radio aún se oye bastante y en el último bloque se corta de golpe. Con la
+    // curva al cuadrado el volumen se va apagando poco a poco y llega a cero sin saltos.
+    double inner = Math.min(2.5, r * 0.15);
+    double x = Math.clamp((d - inner) / (r - inner), 0, 1);
+    double g = (1 - x) * (1 - x);
     return (float) (g * Math.clamp(s.volume(), 0, 100) / 100.0);
   }
 
@@ -223,9 +243,11 @@ final class SpeakerPlayer {
     private boolean readySent, played, opened, retried;
     private long createdAt;
     /** Tiempos para el registro: cuándo empezó a cargar y cuánto tardó en tener enlace. */
-    private final long bornAt = System.nanoTime();
+    private long bornAt = System.nanoTime();
     private long linkMs = -1;
     private ALEngine engine;
+    /** Contexto de OpenAL en el que se creó el reproductor: si cambia, su sonido ya no existe. */
+    private long context;
     // Vigilancia: el audio debe sonar y avanzar mientras el servidor dice que suena.
     private long lastTime = -1, movedAt, silentSince, stalledSince, nudgedAt;
 
@@ -302,6 +324,8 @@ final class SpeakerPlayer {
     /** Hilo del cliente: avanza la carga, crea el reproductor, ajusta volumen y reloj. */
     void tick() {
       if (closed) return;
+      // Por si el aviso de que se apagaba el sonido no llegó: el reproductor quedó en el viejo.
+      if (player != null && context != Media.context()) suspend();
       if (player == null && !resolve()) return;
       if (player == null) return;
       Sync s = sync;
@@ -321,23 +345,38 @@ final class SpeakerPlayer {
         }
         return;
       }
-      player.volume(Math.round(gain() * Settings.volume() * 100));
-      if (dirty || ++revision % 20 == 0) {
+      // Mientras el servidor espera a que alguien la tenga lista, aquí ya suena en silencio desde el
+      // principio y el reloj sigue al propio audio: así se sabe cuándo suena de verdad.
+      boolean starting = s.loading() && !s.paused();
+      player.volume(starting ? 0 : Math.round(gain() * Settings.volume() * 100));
+      long real = player.duration();
+      long duration = real > 0 ? real : s.end();
+      if (starting) {
+        // Desde el principio o, si el parlante se quedó a mitad tras un reinicio, desde ese punto.
+        long at = Math.clamp(Math.max(s.expected(), player.time()), 0, duration);
+        player.sync(new MediaPlayer.PlayerState(
+            ++revision, MediaPlayer.Status.PLAYING, at, duration, 1f, false, false));
+      } else if (dirty || ++revision % 20 == 0) {
         dirty = false;
-        long duration = track.seconds() * 1000L;
         long at = Math.clamp(s.expected(), 0, duration);
         MediaPlayer.Status target =
             s.loading() || s.paused() ? MediaPlayer.Status.PAUSED : MediaPlayer.Status.PLAYING;
         player.sync(new MediaPlayer.PlayerState(revision, target, at, duration, 1f, false, false));
       }
       MediaPlayer.Status now = player.status();
-      if (now == MediaPlayer.Status.PLAYING) status = "Reproduciendo";
+      if (starting && now != MediaPlayer.Status.ERROR) status = "Cargando audio…";
+      else if (now == MediaPlayer.Status.PLAYING) status = "Reproduciendo";
       else if (now == MediaPlayer.Status.PAUSED) status = s.paused() ? "En pausa" : "Listo";
       else if (now == MediaPlayer.Status.BUFFERING) status = "Cargando audio…";
-      // Avisa al servidor de que aquí ya se puede empezar: la canción no avanza mientras carga.
-      if (s.loading() && !readySent && (now == MediaPlayer.Status.PAUSED || now == MediaPlayer.Status.PLAYING)) {
+      // Avisa al servidor cuando el audio ya avanza (o está abierto, si la pusieron en pausa): la
+      // canción y la barra no se mueven hasta entonces. Manda por dónde va y lo que dura de verdad.
+      long time = player.time();
+      boolean heard = s.paused() ? now == MediaPlayer.Status.PAUSED || now == MediaPlayer.Status.PLAYING
+          : now == MediaPlayer.Status.PLAYING && time >= s.expected() + 150;
+      if (s.loading() && !readySent && heard) {
         readySent = true;
-        ParlanteClient.send("ready " + SpeakerPlayer.this.id + " " + this.id);
+        ParlanteClient.send("ready " + SpeakerPlayer.this.id + " " + this.id + " "
+            + Math.max(0, time) + " " + Math.max(0, real));
       }
       if (!opened && (now == MediaPlayer.Status.PLAYING || now == MediaPlayer.Status.PAUSED)) {
         opened = true;
@@ -373,6 +412,8 @@ final class SpeakerPlayer {
         return false;
       }
       long t = System.nanoTime();
+      // Sin sonido en el juego (reiniciándose o sin dispositivo) no se abre nada: se espera.
+      boolean sound = Media.context() != 0;
       for (var it = attempts.iterator(); it.hasNext(); ) {
         Attempt a = it.next();
         MRL.Status st = a.mrl.status();
@@ -385,6 +426,7 @@ final class SpeakerPlayer {
           continue;
         }
         if (st.loaded() && a.mrl.sourceCount() > 0) {
+          if (!sound) continue;
           if (open(a)) return true;
           it.remove();
           continue;
@@ -428,6 +470,7 @@ final class SpeakerPlayer {
         return false;
       }
       attempts.clear();
+      context = Media.context();
       current = a.index;
       justResolved = !a.cached || a.reloaded;
       if (linkMs < 0) linkMs = (System.nanoTime() - bornAt) / 1_000_000;
@@ -475,7 +518,7 @@ final class SpeakerPlayer {
      */
     private void watch(Sync s, MediaPlayer.Status now) {
       long t = System.nanoTime();
-      boolean shouldPlay = !s.loading() && !s.paused() && s.expected() < track.seconds() * 1000L - 3000;
+      boolean shouldPlay = !s.loading() && !s.paused() && s.expected() < s.end() - 3000;
       if (now == MediaPlayer.Status.PLAYING) played = true;
       if (!shouldPlay || now != MediaPlayer.Status.PLAYING) {
         silentSince = 0;
@@ -511,13 +554,39 @@ final class SpeakerPlayer {
       played = false;
       release();
       status = "Reconectando audio…";
+      bornAt = System.nanoTime();
+      linkMs = 0;
       if (index >= 0) launch(index, true);
     }
 
+    /**
+     * El sonido del juego se apaga o ya cambió: se suelta el reproductor y se vuelve a pedir el mismo
+     * enlace (WaterMedia ya lo tiene, no hace falta red); se abre en cuanto vuelva a haber sonido y
+     * sigue al servidor desde donde va la canción.
+     */
+    void suspend() {
+      if (player == null) return;
+      int index = current;
+      LOG.info("El sonido del juego se reinició: se vuelve a abrir «{}»", track.title());
+      release();
+      played = false;
+      retried = false;
+      nudgedAt = 0;
+      silentSince = 0;
+      stalledSince = 0;
+      lastTime = -1;
+      status = "Reconectando audio…";
+      bornAt = System.nanoTime();
+      linkMs = 0;
+      if (index >= 0) launch(index, false);
+    }
+
     private void release() {
-      if (player != null) player.release();
+      MediaPlayer old = player;
       player = null;
+      engine = null;
       current = -1;
+      Media.release(old);
     }
 
     void close() {

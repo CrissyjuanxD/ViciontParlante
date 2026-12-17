@@ -30,6 +30,16 @@ final class Speaker {
   /** La canción está parada en 0 hasta que algún cliente la tiene cargada. */
   boolean shuffle, paused, active, dirty, loading;
   long anchor, pausedAt, idle, nextAction, searchingUntil, loadingSince;
+  /** Lo que dura de verdad el audio que suena (lo mide el mod al abrirlo); 0 si no se sabe. */
+  long length;
+  /** Segundo (ms) desde el que empieza la canción que se está cargando: 0, o donde se quedó. */
+  long from;
+  /** Parado tras un reinicio: al darle a reproducir sigue desde aquí (ms). */
+  long resumeAt;
+  /** Recuperado tras un reinicio: no empieza a contar hasta que haya alguien cerca con el mod. */
+  boolean waitListeners;
+  /** Última cola guardada en disco. */
+  int savedRevision = -1;
   String status = "En espera";
 
   Speaker(UUID id, ItemDisplay display, int radius, int volume) {
@@ -43,9 +53,20 @@ final class Speaker {
     return list.isEmpty() ? null : list.get(Math.min(index, list.size() - 1));
   }
 
-  /** Posición en milisegundos. */
+  /**
+   * Duración de la canción actual en milisegundos: la real del audio si un jugador la ha medido, o
+   * la que dicen Spotify o YouTube. El vídeo que suena puede durar unos segundos más que la ficha.
+   */
+  long duration() {
+    Track track = current();
+    if (track == null) return 0;
+    return length > 0 ? length : track.seconds() * 1000L;
+  }
+
+  /** Posición en milisegundos. Mientras carga, el punto desde el que va a empezar. */
   long position(long now) {
-    if (!active || loading) return 0;
+    if (!active) return 0;
+    if (loading) return from;
     return paused ? pausedAt : Math.max(0, now - anchor);
   }
 
@@ -54,18 +75,32 @@ final class Speaker {
     dirty = true;
   }
 
+  /**
+   * Empieza la canción {@code i} desde {@code offsetMs}. Siempre espera a que algún jugador la
+   * tenga sonando (o al tiempo límite) para que la barra no avance antes de oírse.
+   */
   void play(int i, long offsetMs, long now) {
     index = i;
     bag.remove(Integer.valueOf(i));
     active = true;
     paused = false;
     session++;
+    length = 0;
+    resumeAt = 0;
+    waitListeners = false;
     failed.clear();
-    loading = offsetMs <= 0;
+    loading = true;
+    from = Math.max(0, offsetMs);
     loadingSince = now;
-    anchor = now - Math.max(0, offsetMs);
-    status = loading ? "Cargando…" : "Reproduciendo";
+    anchor = now;
+    status = "Cargando…";
     changed();
+  }
+
+  /** Tras un reinicio: vuelve a la canción donde se quedó, en cuanto haya alguien cerca. */
+  void resume(long offsetMs, long now) {
+    play(Math.clamp(index, 0, Math.max(0, list.size() - 1)), offsetMs, now);
+    waitListeners = true;
   }
 
   void replace(List<Track> tracks, long now) {
@@ -78,13 +113,26 @@ final class Speaker {
     play(shuffle ? ThreadLocalRandom.current().nextInt(list.size()) : 0, 0, now);
   }
 
-  /** Un cliente ya tiene la canción lista: empieza para todos desde el principio. */
+  /** Empieza sin que ningún jugador haya avisado (nadie cerca o nadie la consigue cargar). */
   void ready(int session, long now) {
+    ready(session, now, 0, 0);
+  }
+
+  /**
+   * Un jugador ya oye la canción: su audio va por {@code at} ms (sonando en silencio mientras el
+   * servidor esperaba), así que el reloj arranca justo ahí y la barra no avanza antes de que suene.
+   * {@code real} es lo que dura su audio, para no cortar el final.
+   */
+  void ready(int session, long now, long at, long real) {
     if (!active || !loading || session != this.session) return;
     failStreak = 0;
     loading = false;
-    anchor = now + 250; // margen para que el aviso llegue a todos los clientes a la vez
-    if (paused) pausedAt = 0;
+    waitListeners = false;
+    anchor = at > 0 ? now - Math.clamp(at, from, from + 5000) : now + 250 - from;
+    Track track = current();
+    long expected = track == null ? 0 : track.seconds() * 1000L;
+    if (real > 0 && Math.abs(real - expected) <= Math.max(20_000, expected / 5)) length = real;
+    if (paused) pausedAt = from;
     status = paused ? "En pausa" : "Reproduciendo";
     changed();
   }
@@ -190,12 +238,17 @@ final class Speaker {
 
   /** Avanza solo cuando la canción ha terminado según su duración. */
   void update(long now) {
+    // Recuperado tras un reinicio: espera a que llegue alguien en vez de sonar para nadie.
+    if (active && loading && waitListeners) {
+      if (listeners.isEmpty()) loadingSince = now;
+      else waitListeners = false;
+    }
     // Nadie con el mod cerca, o nadie lo consigue cargar: la canción empieza igualmente.
-    if (active && loading
+    if (active && loading && !waitListeners
         && (now - loadingSince > LOAD_TIMEOUT || (listeners.isEmpty() && now - loadingSince > 1500)))
       ready(session, now);
     Track track = current();
-    if (active && !paused && track != null && position(now) >= track.seconds() * 1000L + 500)
+    if (active && !paused && track != null && position(now) >= duration() + 800)
       next(true, now);
   }
 }

@@ -1,14 +1,20 @@
 package viciont;
 
 import com.google.gson.*;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.zip.*;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.player.*;
+import org.bukkit.event.world.EntitiesLoadEvent;
+import org.bukkit.event.world.EntitiesUnloadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
@@ -20,8 +26,8 @@ import org.bukkit.plugin.java.JavaPlugin;
  */
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
-  static final int PROTOCOL = 4;
-  static final String MOD = "ViciontParlante-Fabric-2.4.2.jar";
+  static final int PROTOCOL = 5;
+  static final String MOD = "ViciontParlante-Fabric-2.4.3.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
@@ -31,6 +37,12 @@ public final class Parlante extends JavaPlugin implements Listener {
   private static final int MAX_QUEUE = 500;
   private int maxRadius, limit, defaultRadius, defaultVolume;
   private long tick;
+  /** Estado de cada parlante (volumen, radio, canción, segundo) guardado en el propio mueble. */
+  private NamespacedKey stateKey;
+  /** Las colas, comprimidas, en plugins/ViciontParlante/parlantes/<id>.json.gz. */
+  private File queues;
+  /** Un solo hilo escribe en disco, en orden, sin parar el servidor. */
+  private ExecutorService disk;
 
   private static final class View {
     final Speaker s;
@@ -56,6 +68,15 @@ public final class Parlante extends JavaPlugin implements Listener {
   public void onEnable() {
     saveDefaultConfig();
     loadSettings();
+    stateKey = new NamespacedKey(this, "estado");
+    queues = new File(getDataFolder(), "parlantes");
+    queues.mkdirs();
+    disk = Executors.newSingleThreadExecutor(r -> {
+      Thread t = new Thread(r, "ViciontParlante-guardado");
+      t.setDaemon(true);
+      return t;
+    });
+    forgetOldQueues();
     var command = getCommand("viciontparlante");
     command.setExecutor((sender, cmd, label, args) -> {
       admin(sender, label, args);
@@ -78,19 +99,29 @@ public final class Parlante extends JavaPlugin implements Listener {
               else Bukkit.getScheduler().runTask(this, () -> command(p, text));
             });
     Bukkit.getScheduler().runTaskTimer(this, this::update, 1, 1);
+    // Tras un reinicio (o /reload), los parlantes que sonaban vuelven a sonar donde se quedaron.
+    for (World w : Bukkit.getWorlds())
+      for (ItemDisplay d : w.getEntitiesByClass(ItemDisplay.class)) restore(d);
     getLogger().info("Reproducción en el cliente activa (protocolo " + PROTOCOL + ").");
   }
 
   @Override
   public void onDisable() {
+    // Aquí Paper ya no deja mandar mensajes a los clientes: solo se guarda cada parlante. Al
+    // cerrar el servidor los jugadores se desconectan y su cliente para el audio por sí solo.
     long now = System.currentTimeMillis();
     for (Speaker s : speakers.values()) {
-      s.halt("En espera");
-      sync(s, now);
+      try {
+        save(s, now);
+      } catch (RuntimeException e) {
+        getLogger().warning("No se pudo guardar un parlante: " + e);
+      }
     }
-    for (UUID id : views.keySet()) {
-      Player p = Bukkit.getPlayer(id);
-      if (p != null) p.sendPluginMessage(this, CHANNEL, new byte[] {4});
+    disk.shutdown();
+    try {
+      if (!disk.awaitTermination(10, TimeUnit.SECONDS)) getLogger().warning("No se terminaron de guardar las colas.");
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
     speakers.clear();
     views.clear();
@@ -160,7 +191,7 @@ public final class Parlante extends JavaPlugin implements Listener {
       Track t = s.current();
       if (!s.active || t == null) continue;
       sender.sendMessage("§8- §f" + t.title() + " §7· " + s.status + " · "
-          + Math.max(0, s.position(now) / 1000) + "/" + t.seconds() + " s · "
+          + Math.max(0, s.position(now) / 1000) + "/" + s.duration() / 1000 + " s · "
           + s.listeners.size() + " oyentes · radio " + s.radius);
     }
   }
@@ -222,7 +253,7 @@ public final class Parlante extends JavaPlugin implements Listener {
       p.sendMessage("§dActualiza tu mod a " + MOD + " para usar este parlante.");
       return;
     }
-    Speaker s = speakers.computeIfAbsent(id, k -> new Speaker(k, d, defaultRadius, defaultVolume));
+    Speaker s = speaker(d);
     if (!valid(s, p)) return;
     View view = new View(s);
     views.put(p.getUniqueId(), view);
@@ -329,7 +360,7 @@ public final class Parlante extends JavaPlugin implements Listener {
       case "stop" -> s.clear();
       case "pause" -> {
         if (s.active) s.togglePause(now);
-        else if (!s.list.isEmpty() && canStart(s, p)) s.play(s.index, 0, now);
+        else if (!s.list.isEmpty() && canStart(s, p)) s.play(s.index, s.resumeAt, now);
       }
       case "next", "prev", "pick", "seek" -> {
         if (s.list.isEmpty() || !canStart(s, p)) return;
@@ -341,7 +372,7 @@ public final class Parlante extends JavaPlugin implements Listener {
             s.remember();
             s.play(n, 0, now);
           }
-          default -> s.seek(Math.clamp(n, 0, Math.max(0, s.current().seconds() - 1)) * 1000L, now);
+          default -> s.seek(Math.clamp(n, 0, Math.max(0, s.duration() / 1000 - 1)) * 1000L, now);
         }
       }
       default -> {
@@ -411,15 +442,17 @@ public final class Parlante extends JavaPlugin implements Listener {
     }
   }
 
-  /** «ready <parlante> <sesión>»: ese jugador ya puede reproducir la canción. */
+  /** «ready <parlante> <sesión> <ms sonando> <duración real ms>»: ese jugador ya oye la canción. */
   private void ready(Player p, String arg) {
     String[] parts = arg.split(" ");
-    if (parts.length != 2) return;
+    if (parts.length != 2 && parts.length != 4) return;
     try {
       Speaker s = speakers.get(UUID.fromString(parts[0]));
       if (s == null || !s.listeners.contains(p.getUniqueId())) return;
       long now = System.currentTimeMillis();
-      s.ready(Integer.parseInt(parts[1]), now);
+      if (parts.length == 4)
+        s.ready(Integer.parseInt(parts[1]), now, Long.parseLong(parts[2]), Long.parseLong(parts[3]));
+      else s.ready(Integer.parseInt(parts[1]), now);
       if (s.dirty) {
         sync(s, now);
         refresh(s);
@@ -475,11 +508,13 @@ public final class Parlante extends JavaPlugin implements Listener {
     for (var it = speakers.values().iterator(); it.hasNext(); ) {
       Speaker s = it.next();
       if (!s.display.isValid() || s.idle > 12000) {
+        if (s.display.isValid()) save(s, now);
         s.halt("En espera");
         sync(s, now);
         it.remove();
         continue;
       }
+      if (tick % 100 == 0) save(s, now);
       if (tick % 20 == 0) {
         boolean watched = views.values().stream().anyMatch(v -> v.s == s);
         s.idle = watched || (s.active && !s.paused) ? 0 : s.idle + 20;
@@ -528,6 +563,7 @@ public final class Parlante extends JavaPlugin implements Listener {
     o.addProperty("w", s.loading);
     o.addProperty("t", s.position(now));
     o.addProperty("p", s.paused);
+    if (s.length > 0) o.addProperty("len", s.length);
     track.write(o, "");
     Track next = null;
     if (s.shuffle && !s.bag.isEmpty()) next = s.list.get(s.bag.getLast());
@@ -564,7 +600,7 @@ public final class Parlante extends JavaPlugin implements Listener {
     if (song != null) {
       o.addProperty("title", song.title());
       o.addProperty("artist", song.artist());
-      o.addProperty("duration", song.seconds());
+      o.addProperty("duration", (s.duration() + 500) / 1000);
       o.addProperty("vid", song.id());
       o.addProperty("img", song.image());
     }
@@ -582,5 +618,136 @@ public final class Parlante extends JavaPlugin implements Listener {
       o.add("queue", queue);
     }
     p.sendPluginMessage(this, CHANNEL, ((open ? "\2" : "\3") + o).getBytes(StandardCharsets.UTF_8));
+  }
+
+  // ---------------------------------------------------------------- guardado entre reinicios
+
+  /** El parlante de ese mueble: el que ya está en marcha o uno nuevo con lo que tenía guardado. */
+  private Speaker speaker(ItemDisplay d) {
+    Speaker s = speakers.get(d.getUniqueId());
+    if (s != null) return s;
+    s = new Speaker(d.getUniqueId(), d, defaultRadius, defaultVolume);
+    load(s, System.currentTimeMillis());
+    speakers.put(s.id, s);
+    return s;
+  }
+
+  /** Si el mueble es un parlante que sonaba al guardarse, vuelve a ponerlo en marcha. */
+  private void restore(ItemDisplay d) {
+    if (speakers.containsKey(d.getUniqueId()) || !"parlante".equals(tag(d, "mueble"))) return;
+    String json = d.getPersistentDataContainer().get(stateKey, PersistentDataType.STRING);
+    if (json == null || !json.contains("\"m\":\"play\"")) return;
+    Speaker s = speaker(d);
+    if (s.active) getLogger().info("Parlante recuperado: «" + s.current().title() + "» desde el segundo " + s.from / 1000 + ".");
+  }
+
+  @EventHandler
+  public void loaded(EntitiesLoadEvent e) {
+    for (Entity entity : e.getEntities()) if (entity instanceof ItemDisplay d) restore(d);
+  }
+
+  @EventHandler
+  public void unloading(EntitiesUnloadEvent e) {
+    long now = System.currentTimeMillis();
+    for (Entity entity : e.getEntities()) {
+      Speaker s = speakers.get(entity.getUniqueId());
+      if (s != null) save(s, now);
+    }
+  }
+
+  /** Volumen, radio, aleatorio, canción y segundo van en el mueble; la cola, en un archivo aparte. */
+  private void save(Speaker s, long now) {
+    if (!s.display.isValid()) return;
+    JsonObject o = new JsonObject();
+    o.addProperty("r", s.radius);
+    o.addProperty("v", s.volume);
+    o.addProperty("sh", s.shuffle);
+    o.addProperty("i", s.index);
+    o.addProperty("t", s.active ? s.position(now) : s.resumeAt);
+    o.addProperty("m", s.list.isEmpty() ? "stop" : s.active ? (s.paused ? "pause" : "play") : s.resumeAt > 0 ? "pause" : "stop");
+    s.display.getPersistentDataContainer().set(stateKey, PersistentDataType.STRING, o.toString());
+    File file = new File(queues, s.id + ".json.gz");
+    if (s.savedRevision == s.revision) {
+      // Una cola que no cambia también se sigue usando: que la limpieza de las viejas no la borre.
+      if (tick % 72000 == 0 && !s.list.isEmpty()) disk.execute(() -> file.setLastModified(System.currentTimeMillis()));
+      return;
+    }
+    s.savedRevision = s.revision;
+    if (s.list.isEmpty()) {
+      disk.execute(() -> file.delete());
+      return;
+    }
+    JsonArray array = new JsonArray();
+    for (Track t : s.list) array.add(t.save());
+    String text = array.toString();
+    disk.execute(() -> {
+      File temp = new File(queues, s.id + ".tmp");
+      try (Writer w = new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(temp)), StandardCharsets.UTF_8)) {
+        w.write(text);
+      } catch (IOException e) {
+        getLogger().warning("No se pudo guardar la cola de un parlante: " + e.getMessage());
+        return;
+      }
+      try {
+        Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (IOException e) {
+        temp.renameTo(file);
+      }
+    });
+  }
+
+  /** Recupera lo guardado de un parlante; si sonaba, sigue donde estaba cuando llegue alguien. */
+  private void load(Speaker s, long now) {
+    String json = s.display.getPersistentDataContainer().get(stateKey, PersistentDataType.STRING);
+    if (json == null) return;
+    JsonObject o;
+    try {
+      o = JsonParser.parseString(json).getAsJsonObject();
+      s.radius = Math.clamp(o.get("r").getAsInt(), 3, maxRadius);
+      s.volume = Math.clamp(o.get("v").getAsInt(), 0, 100);
+      s.shuffle = o.has("sh") && o.get("sh").getAsBoolean();
+    } catch (RuntimeException e) {
+      return;
+    }
+    List<Track> tracks = readQueue(s.id);
+    if (tracks.isEmpty()) return;
+    s.list.addAll(tracks);
+    s.revision++;
+    s.savedRevision = s.revision;
+    s.index = Math.clamp(o.has("i") ? o.get("i").getAsInt() : 0, 0, tracks.size() - 1);
+    long at = Math.max(0, o.has("t") ? o.get("t").getAsLong() : 0);
+    if (at > tracks.get(s.index).seconds() * 1000L - 3000) at = 0;
+    String mode = o.has("m") ? o.get("m").getAsString() : "stop";
+    if (mode.equals("play") && activeCount() < limit) s.resume(at, now);
+    else if (!mode.equals("stop")) {
+      s.resumeAt = at;
+      s.status = "En pausa";
+    }
+  }
+
+  private List<Track> readQueue(UUID id) {
+    File file = new File(queues, id + ".json.gz");
+    if (!file.isFile()) return List.of();
+    try (Reader r = new InputStreamReader(new GZIPInputStream(new FileInputStream(file)), StandardCharsets.UTF_8)) {
+      List<Track> tracks = new ArrayList<>();
+      for (JsonElement element : JsonParser.parseReader(r).getAsJsonArray()) {
+        if (tracks.size() >= MAX_QUEUE) break;
+        Track t = Track.parse(element);
+        if (t != null) tracks.add(t);
+      }
+      file.setLastModified(System.currentTimeMillis());
+      return tracks;
+    } catch (IOException | RuntimeException e) {
+      getLogger().warning("No se pudo leer la cola guardada de un parlante: " + e.getMessage());
+      return List.of();
+    }
+  }
+
+  /** Colas de muebles que ya no existen: se borran si nadie las ha usado en 90 días. */
+  private void forgetOldQueues() {
+    long limit = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(90);
+    File[] files = queues.listFiles((dir, name) -> name.endsWith(".json.gz") || name.endsWith(".tmp"));
+    if (files == null) return;
+    for (File f : files) if (f.lastModified() < limit) f.delete();
   }
 }

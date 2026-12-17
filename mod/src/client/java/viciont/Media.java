@@ -4,6 +4,11 @@ import java.io.IOException;
 import java.net.URI;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import org.lwjgl.openal.ALC;
+import org.lwjgl.openal.ALC10;
+import org.lwjgl.openal.EXTThreadLocalContext;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.watermedia.api.player.ALEngine;
 import org.watermedia.api.player.MRL;
 import org.watermedia.api.player.MediaPlayer;
@@ -15,7 +20,41 @@ import org.watermedia.api.util.MediaQuality;
  * reproduce con FFmpeg por OpenAL. Este mod no lleva decodificadores ni ejecuta programas.
  */
 final class Media {
+  private static final Logger LOG = LoggerFactory.getLogger("ViciontParlante");
+
   private Media() {}
+
+  /**
+   * Contexto de OpenAL activo, el mismo que mira WaterMedia al crear y usar su motor de audio. Cambia
+   * cuando Minecraft reinicia su sonido (F3+T, otros auriculares) y es 0 si el juego no tiene sonido.
+   */
+  static long context() {
+    long local = 0;
+    try {
+      if (ALC.getCapabilities().ALC_EXT_thread_local_context)
+        local = EXTThreadLocalContext.alcGetThreadContext();
+    } catch (RuntimeException | LinkageError ignored) {
+    }
+    try {
+      return local != 0 ? local : ALC10.alcGetCurrentContext();
+    } catch (RuntimeException | LinkageError e) {
+      return 0;
+    }
+  }
+
+  /**
+   * Suelta un reproductor sin que nunca pueda cerrar el juego. WaterMedia corta la descarga y libera
+   * el decodificador y su memoria antes de tocar el sonido; lo único que puede fallar después es
+   * soltar las fuentes de un OpenAL que Minecraft ya destruyó, y esas se fueron con él.
+   */
+  static void release(MediaPlayer player) {
+    if (player == null) return;
+    try {
+      player.release();
+    } catch (RuntimeException | LinkageError e) {
+      LOG.debug("El audio ya estaba suelto: {}", e.toString());
+    }
+  }
 
   /**
    * Enlace ya resuelto por WaterMedia (lo guarda en caché unas horas). Bloquea hasta que termina:
@@ -102,7 +141,7 @@ final class Media {
       }
       throw new TimeoutException("WaterMedia tardó demasiado");
     } finally {
-      player.release();
+      release(player);
     }
   }
 }

@@ -15,9 +15,12 @@ import net.minecraft.network.RegistryByteBuf;
 import net.minecraft.network.codec.PacketCodec;
 import net.minecraft.network.packet.CustomPayload;
 import net.minecraft.util.Identifier;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class ParlanteClient implements ClientModInitializer {
-  static final int PROTOCOL = 4;
+  static final int PROTOCOL = 5;
+  private static final Logger LOG = LoggerFactory.getLogger("ViciontParlante");
 
   private record Message(byte[] bytes) implements CustomPayload {
     static final Id<Message> ID = new Id<>(Identifier.of("viciontparlante", "player"));
@@ -74,6 +77,36 @@ public final class ParlanteClient implements ClientModInitializer {
     players.clear();
   }
 
+  /**
+   * Minecraft está a punto de apagar su motor de sonido (lo llama el mixin). Solo desde el hilo del
+   * juego, que es el único que toca los parlantes; si no, se encarga la comprobación de cada tick.
+   */
+  public static void soundStopping() {
+    MinecraftClient client = MinecraftClient.getInstance();
+    if (client == null || !client.isOnThread()) return;
+    for (SpeakerPlayer p : players.values()) {
+      try {
+        p.soundStopping();
+      } catch (RuntimeException e) {
+        LOG.warn("No se pudo soltar el audio de un parlante", e);
+      }
+    }
+  }
+
+  /** Un fallo en un parlante nunca cierra el juego: se suelta su audio y se vuelve a crear solo. */
+  private static boolean tick(SpeakerPlayer p, MinecraftClient client) {
+    try {
+      return p.tick(client);
+    } catch (RuntimeException e) {
+      LOG.warn("Fallo en un parlante, se vuelve a cargar su audio", e);
+      try {
+        p.close();
+      } catch (RuntimeException ignored) {
+      }
+      return false; // el siguiente aviso del servidor lo crea de nuevo
+    }
+  }
+
   @Override
   public void onInitializeClient() {
     PayloadTypeRegistry.playS2C().register(Message.ID, Message.CODEC);
@@ -95,7 +128,7 @@ public final class ParlanteClient implements ClientModInitializer {
             hellos++;
             nextHello = now + 2500;
           }
-          if (!players.isEmpty()) players.values().removeIf(p -> !p.tick(client));
+          if (!players.isEmpty()) players.values().removeIf(p -> !tick(p, client));
         });
     ClientPlayConnectionEvents.DISCONNECT.register(
         (handler, client) ->
@@ -171,7 +204,8 @@ public final class ParlanteClient implements ClientModInitializer {
             o.get("y").getAsDouble(),
             o.get("z").getAsDouble(),
             o.get("r").getAsInt(),
-            o.get("v").getAsInt());
+            o.get("v").getAsInt(),
+            o.has("len") ? o.get("len").getAsLong() : 0);
     players.computeIfAbsent(id, SpeakerPlayer::new).accept(state);
   }
 }

@@ -70,6 +70,18 @@ record Track(String id, String title, String artist, int seconds, String image, 
     return new Track(id, title, clean(text(o, "a"), 80), seconds, image, url);
   }
 
+  /** Para guardar en disco: mismas claves que lee {@link #parse}. */
+  JsonObject save() {
+    JsonObject o = new JsonObject();
+    if (!id.isEmpty()) o.addProperty("id", id);
+    if (!url.isEmpty()) o.addProperty("u", url);
+    o.addProperty("t", title);
+    if (!artist.isEmpty()) o.addProperty("a", artist);
+    o.addProperty("s", seconds);
+    if (!image.isEmpty()) o.addProperty("i", image);
+    return o;
+  }
+
   void write(JsonObject o, String prefix) {
     o.addProperty(prefix + "id", id);
     if (!url.isEmpty()) o.addProperty(prefix + "u", url);
