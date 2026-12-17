@@ -4,7 +4,7 @@ Música compartida desde el mueble Parlante de OneBlockPlugin para Minecraft Jav
 
 ![Vista previa del parlante con una cola de ejemplo](docs/Parlante.png)
 
-## Cómo funciona (versión 2.4.1)
+## Cómo funciona (versión 2.4.2)
 
 YouTube bloquea las IP de servidores y hostings: desde ahí pide «iniciar sesión» o «confirmar que no eres un bot» casi siempre. Por eso las versiones 1.x, que descargaban el audio en el servidor, fallaban.
 
@@ -24,7 +24,8 @@ Desde la 2.2.0 el mod **no incluye ningún reproductor, librería nativa (DLL) n
 - La canción **no empieza hasta que el audio está listo**: mientras carga, el tiempo y la barra quedan en 0:00 y luego arranca desde el principio para todos. Empieza en cuanto el primer jugador cercano la tiene lista; si nadie responde en 30 s, empieza igual.
 - WaterMedia empieza a preparar el audio mientras el mod lee el título y la duración del enlace, así que la primera canción entra antes.
 - En una cola, **la siguiente canción se abre 25 segundos antes** de que acabe la actual (en pausa y sin sonido), y el cambio de canción es inmediato. Solo hay una canción preparada a la vez.
-- Para las canciones de Spotify se buscan varias versiones en YouTube. Si la primera tarda más de 6 s, se pide también la segunda y suena la que llegue antes. Con un enlace de YouTube concreto no se hace: solo se busca otra versión si ese vídeo no se puede reproducir. Si una versión falla, se pasa a la siguiente sin esperar; si el audio no abre en 7 s, también.
+- **De dónde sale el audio:** un enlace de YouTube o de YouTube Music suena con ese mismo vídeo. Las canciones de Spotify se buscan **primero en YouTube Music**, que tiene el audio oficial del disco (los canales «Artista - Topic», sin intros ni finales de videoclip); se usa si la duración coincide (±3 s) y es del mismo artista o tiene el mismo título. Si no hay ninguna así, se usa la búsqueda normal de YouTube, que se hace a la vez para no esperar más. En `logs/latest.log` queda de dónde salió cada una («canción oficial de YouTube Music» o «vídeo de YouTube»).
+- Para las canciones de Spotify se buscan varias versiones. Si la primera tarda más de 6 s, se pide también la segunda y suena la que llegue antes. Con un enlace de YouTube concreto no se hace: solo se busca otra versión si ese vídeo no se puede reproducir. Si una versión falla, se pasa a la siguiente sin esperar; si el audio no abre en 7 s, también.
 - **Si nadie cerca puede reproducir una canción, el parlante pasa solo a la siguiente** (avisa en la barra de acción). Tras 5 canciones seguidas que no se pueden reproducir, o si era la última de la lista, se para con «No se pudo reproducir» en lugar de quedarse en rojo sin avanzar. Si otros jugadores sí la oyen, tu mod lo vuelve a intentar a los 20 s.
 - **La primera canción de cada sesión tarda más** porque WaterMedia comprueba si hay un yt-dlp nuevo y el sistema tiene que arrancarlo en frío (en Windows además se descomprime y el antivirus lo revisa). Desde la 2.4.1 ese arranque se hace al abrir el parlante, mientras pegas el enlace.
 - En la pantalla se ve en qué paso va: «Buscando canción…» (solo las de Spotify, menos de un segundo), «Preparando audio…» (WaterMedia saca el enlace del audio con yt-dlp) y «Cargando audio…» (se abre el audio).
@@ -42,11 +43,11 @@ WaterMedia tiene su propia caché de red: guarda en la carpeta temporal del sist
 
 ## Instalación
 
-1. **Servidor:** apaga el servidor. Usa Java 21, Paper 1.21.11 y OneBlockPlugin. Retira el JAR anterior de ViciontParlante y coloca **ViciontParlante-Paper-2.4.1.jar** en `plugins/`. Se respeta `plugins/ViciontParlante/config.yml`.
+1. **Servidor:** apaga el servidor. Usa Java 21, Paper 1.21.11 y OneBlockPlugin. Retira el JAR anterior de ViciontParlante y coloca **ViciontParlante-Paper-2.4.2.jar** en `plugins/`. Se respeta `plugins/ViciontParlante/config.yml`.
 2. **Jugadores:** cada jugador que quiera escuchar necesita, en `mods/`:
    - Fabric Loader 0.19.3 o posterior y Fabric API para 1.21.11.
    - **[WaterMedia](https://modrinth.com/mod/watermedia) 3.x** con sus binarios (*WaterMedia Binaries*). Si ya tienes un mod de vídeo que usa WaterMedia, ya lo tienes.
-   - **ViciontParlante-Fabric-2.4.1.jar**. Retira las versiones anteriores: el servidor avisa si alguien entra con una que no es compatible.
+   - **ViciontParlante-Fabric-2.4.2.jar**. Retira las versiones anteriores: el servidor avisa si alguien entra con una que no es compatible.
 
 Si vienes de 1.2.x o 1.3.x: la carpeta `plugins/ViciontParlante/bin/` y el archivo `youtube-cookies.txt` ya no se usan. Si subiste cookies, retíralas del hosting y cierra esa sesión desde tu cuenta.
 
@@ -59,7 +60,7 @@ Haz clic derecho sobre un Parlante de la tienda de muebles. Pega un enlace y pul
 - Si el vídeo exacto no se puede reproducir en el PC de un jugador, el mod busca automáticamente otra versión de la misma canción.
 - Todos los jugadores con el mod que estén a un máximo de seis bloques pueden cambiar la canción, pausar, saltar, ajustar volumen y radio o activar el modo aleatorio. No se necesita OP.
 - **La cola** admite hasta 500 temas. Se recorre con la rueda del ratón o la barra lateral, y el **buscador** de arriba filtra por título o artista al instante (sin distinguir mayúsculas ni tildes). **Ir a la actual** vuelve a la canción que suena.
-- Las listas de YouTube se leen enteras hasta 500 vídeos. **Spotify solo deja leer las primeras 100 canciones** de una lista o álbum sin iniciar sesión; para listas más largas, usa la misma lista en YouTube Music.
+- Las listas de YouTube se leen enteras hasta 500 vídeos. **Spotify solo deja leer las primeras 100 canciones** de una lista o álbum sin iniciar sesión. Su API oficial tampoco sirve: desde febrero de 2026 las aplicaciones normales solo reciben las canciones de listas propias o colaborativas. Para listas más largas, pásala a YouTube o YouTube Music (por ejemplo con TuneMyMusic) y pega ese enlace.
 - La música sigue al cerrar la pantalla y se atenúa con la distancia hasta el radio configurado (15 bloques por defecto).
 - El estado de la pantalla sale en morado pastel cuando todo va bien («Listo», «Reproduciendo», «En pausa»…) y en rojo pastel solo si hay un problema.
 - Cada jugador tiene su propio control **Viciont Parlante** en *Opciones → Música y sonidos* para subir o bajar el volumen de los parlantes sin tocar el resto de sonidos.
@@ -92,5 +93,5 @@ En la pantalla del parlante aparece en rojo el motivo si un jugador no puede rep
 
 Con JDK 21:
 
-- Plugin: `mvn clean package` en `plugin/` → `target/ViciontParlante-Paper-2.4.1.jar`.
-- Mod: `./gradlew build` (o `gradlew.bat build`) en `mod/` → `build/libs/ViciontParlante-Fabric-2.4.1.jar` (no el que termina en `-sources`).
+- Plugin: `mvn clean package` en `plugin/` → `target/ViciontParlante-Paper-2.4.2.jar`.
+- Mod: `./gradlew build` (o `gradlew.bat build`) en `mod/` → `build/libs/ViciontParlante-Fabric-2.4.2.jar` (no el que termina en `-sources`).

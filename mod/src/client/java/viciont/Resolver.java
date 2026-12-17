@@ -16,6 +16,7 @@ import java.util.regex.*;
  * reproduce. Se ejecuta en el PC de cada jugador, con su propia conexión.
  */
 final class Resolver implements AutoCloseable {
+  private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger("ViciontParlante");
   static final int MAX = 500;
   private static Resolver instance;
 
@@ -276,12 +277,98 @@ final class Resolver implements AutoCloseable {
    * Versiones de la canción encontradas en YouTube, por relevancia y con duración parecida. Sirve
    * para las canciones de Spotify y como respaldo cuando el vídeo exacto no se puede reproducir.
    */
+  /** Búsquedas en curso: si la misma canción se pide dos veces a la vez, se espera a la primera. */
+  private final Map<String, CompletableFuture<List<YouTube.Hit>>> running = new ConcurrentHashMap<>();
+
   List<YouTube.Hit> search(Track track) throws Exception {
     String key = track.query() + "|" + track.seconds();
     List<YouTube.Hit> cached = searches.get(key);
     if (cached != null) return cached;
-    List<YouTube.Hit> hits = youtube.search(track.query(), 8);
-    if (hits.isEmpty()) throw new IOException("YouTube no encontró la canción");
+    CompletableFuture<List<YouTube.Hit>> mine = new CompletableFuture<>();
+    CompletableFuture<List<YouTube.Hit>> other = running.putIfAbsent(key, mine);
+    if (other != null) {
+      try {
+        return other.get(15, TimeUnit.SECONDS);
+      } catch (ExecutionException e) {
+        throw e.getCause() instanceof Exception cause ? cause : e;
+      }
+    }
+    try {
+      List<YouTube.Hit> result = find(track, key);
+      mine.complete(result);
+      return result;
+    } catch (Exception e) {
+      mine.completeExceptionally(e);
+      throw e;
+    } finally {
+      running.remove(key);
+    }
+  }
+
+  private List<YouTube.Hit> find(Track track, String key) throws Exception {
+    // Primero YouTube Music (el audio oficial del disco); YouTube, a la vez, por si no está ahí.
+    String artist = track.artist().split("\\s*,\\s*")[0];
+    var music = youtube.music((track.title() + " " + artist).strip()).exceptionally(e -> List.of());
+    List<YouTube.Hit> hits;
+    Exception failure = null;
+    try {
+      hits = youtube.search(track.query(), 8);
+    } catch (Exception e) {
+      hits = List.of();
+      failure = e;
+    }
+    YouTube.Hit song = null;
+    try {
+      song = official(track, music.get(4, TimeUnit.SECONDS));
+    } catch (Exception ignored) {
+    }
+    if (hits.isEmpty() && song == null) {
+      if (failure != null) throw failure;
+      throw new IOException("YouTube no encontró la canción");
+    }
+    List<YouTube.Hit> result = hits.isEmpty() ? List.of() : rank(track, hits);
+    if (song != null) {
+      List<YouTube.Hit> merged = new ArrayList<>();
+      merged.add(song);
+      for (YouTube.Hit h : result) if (!h.id().equals(song.id()) && merged.size() < 3) merged.add(h);
+      result = List.copyOf(merged);
+    }
+    LOG.info("«{}»: {} ({})", track.title(),
+        song != null ? "canción oficial de YouTube Music" : "vídeo de YouTube", result.getFirst().id());
+    searches.put(key, result);
+    return result;
+  }
+
+  /**
+   * La canción oficial de YouTube Music (audio del disco) que corresponde a la de Spotify: misma
+   * duración (±3 s) y mismo artista o mismo título. Null si no hay ninguna clara.
+   */
+  static YouTube.Hit official(Track wanted, List<YouTube.Song> songs) {
+    String artist = plain(wanted.artist().split("\\s*,\\s*")[0]);
+    String title = plain(wanted.title().replaceFirst("\\s*(?:[(\\[]|\\s[-–]\\s).*$", ""));
+    for (YouTube.Song s : songs) {
+      if (!s.official()) continue;
+      YouTube.Hit h = s.hit();
+      if (Math.abs(h.seconds() - wanted.seconds()) > 3) continue;
+      String hitArtist = plain(h.author()), hitTitle = plain(h.title());
+      boolean sameArtist = !artist.isEmpty() && !hitArtist.isEmpty()
+          && (hitArtist.contains(artist) || artist.contains(hitArtist));
+      boolean sameTitle = !title.isEmpty() && (hitTitle.contains(title) || title.contains(hitTitle));
+      if (sameArtist || sameTitle) return h;
+    }
+    return null;
+  }
+
+  /** Minúsculas, sin tildes ni signos: «Beyoncé – Halo!» → «beyoncehalo». */
+  private static String plain(String s) {
+    return java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD)
+        .replaceAll("\\p{M}", "")
+        .toLowerCase(Locale.ROOT)
+        .replaceAll("[^\\p{L}\\p{N}]", "");
+  }
+
+  /** Vídeos de YouTube con duración parecida, por relevancia y por lo que parece el audio original. */
+  private List<YouTube.Hit> rank(Track track, List<YouTube.Hit> hits) {
     int tolerance = Math.max(15, track.seconds() / 10);
     List<YouTube.Hit> close = new ArrayList<>();
     for (YouTube.Hit h : hits) if (Math.abs(h.seconds() - track.seconds()) <= tolerance) close.add(h);
@@ -291,9 +378,7 @@ final class Resolver implements AutoCloseable {
     Map<YouTube.Hit, Integer> rank = new HashMap<>();
     for (int i = 0; i < hits.size(); i++) rank.put(hits.get(i), i * 2 + score(track, hits.get(i)));
     result.sort(Comparator.comparingInt(rank::get));
-    result = List.copyOf(result.subList(0, Math.min(3, result.size())));
-    searches.put(key, result);
-    return result;
+    return List.copyOf(result.subList(0, Math.min(3, result.size())));
   }
 
   private static final Pattern VARIANT =

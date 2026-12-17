@@ -7,6 +7,8 @@ import java.net.http.*;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.regex.Pattern;
 
 /**
  * Datos de YouTube (título, canal, duración) con su API web pública: búsquedas, listas y fichas de
@@ -15,6 +17,21 @@ import java.util.*;
 final class YouTube {
   /** Un vídeo: identificador, título, canal y duración en segundos. */
   record Hit(String id, String title, String author, int seconds) {}
+
+  /**
+   * Un resultado de YouTube Music y su tipo: {@code MUSIC_VIDEO_TYPE_ATV} es el audio oficial del
+   * disco (los canales «Artista - Topic»), OMV un videoclip oficial y UGC un vídeo de cualquiera.
+   */
+  record Song(Hit hit, String type) {
+    boolean official() {
+      return "MUSIC_VIDEO_TYPE_ATV".equals(type);
+    }
+  }
+
+  private static final String MUSIC_VERSION = "1.20261213.16.00";
+  /** Filtro «Canciones» de la búsqueda de YouTube Music. */
+  private static final String SONGS_ONLY = "EgWKAQIIAWoMEAQQBRAVEBAQChAR";
+  private static final Pattern CLOCK = Pattern.compile("\\d{1,2}(:\\d{2}){1,2}");
 
   private static final String CLIENT_VERSION = "2.20251201.01.00";
   private static final String VIDEOS_ONLY = "EgIQAQ%3D%3D";
@@ -40,6 +57,85 @@ final class YouTube {
       if (hits.size() >= limit) break;
     }
     return hits;
+  }
+
+  /** Busca canciones en YouTube Music sin bloquear: corre a la vez que la búsqueda de YouTube. */
+  CompletableFuture<List<Song>> music(String query) {
+    JsonObject client = new JsonObject();
+    client.addProperty("clientName", "WEB_REMIX");
+    client.addProperty("clientVersion", MUSIC_VERSION);
+    client.addProperty("hl", "es");
+    client.addProperty("gl", "ES");
+    JsonObject context = new JsonObject();
+    context.add("client", client);
+    JsonObject body = new JsonObject();
+    body.add("context", context);
+    body.addProperty("query", query);
+    body.addProperty("params", SONGS_ONLY);
+    var request =
+        HttpRequest.newBuilder(URI.create("https://music.youtube.com/youtubei/v1/search?prettyPrint=false"))
+            .timeout(Duration.ofSeconds(6))
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+            .header("Origin", "https://music.youtube.com")
+            .header("Referer", "https://music.youtube.com/")
+            .header("X-YouTube-Client-Name", "67")
+            .header("X-YouTube-Client-Version", MUSIC_VERSION)
+            .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
+            .build();
+    return http.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        .thenApply(
+            response -> {
+              if (response.statusCode() != 200 || response.body().length() > 8_000_000) return List.of();
+              return songs(JsonParser.parseString(response.body()).getAsJsonObject());
+            });
+  }
+
+  /** Resultados de una respuesta de búsqueda de YouTube Music, en el orden en que aparecen. */
+  static List<Song> songs(JsonObject response) {
+    List<Song> out = new ArrayList<>();
+    for (JsonObject card : find(response, "musicCardShelfRenderer", new ArrayList<>())) {
+      Song song = song(card.get("title"), card.get("subtitle"));
+      if (song != null) out.add(song);
+    }
+    for (JsonObject item : find(response, "musicResponsiveListItemRenderer", new ArrayList<>())) {
+      if (!(item.get("flexColumns") instanceof JsonArray columns) || columns.size() < 2) continue;
+      Song song = song(column(columns, 0), column(columns, 1));
+      if (song != null && out.stream().noneMatch(s -> s.hit().id().equals(song.hit().id()))) out.add(song);
+    }
+    return out;
+  }
+
+  private static JsonElement column(JsonArray columns, int i) {
+    return columns.get(i) instanceof JsonObject c
+            && c.get("musicResponsiveListItemFlexColumnRenderer") instanceof JsonObject r
+        ? r.get("text")
+        : null;
+  }
+
+  /** Título con el enlace al vídeo y subtítulo «Canción • Artista • Álbum • 3:33». */
+  private static Song song(JsonElement title, JsonElement subtitle) {
+    List<JsonObject> watch = find(title, "watchEndpoint", new ArrayList<>());
+    if (watch.isEmpty()) return null;
+    String id = text(watch.getFirst().get("videoId"));
+    String type = "";
+    for (JsonObject config : find(watch.getFirst(), "watchEndpointMusicConfig", new ArrayList<>()))
+      type = text(config.get("musicVideoType"));
+    int seconds = 0;
+    StringBuilder artists = new StringBuilder();
+    if (subtitle instanceof JsonObject o && o.get("runs") instanceof JsonArray runs) {
+      for (JsonElement r : runs) {
+        if (!(r instanceof JsonObject run)) continue;
+        String t = text(run.get("text")).strip();
+        if (CLOCK.matcher(t).matches()) seconds = clock(t);
+        boolean artist = false;
+        for (JsonObject page : find(run, "browseEndpointContextMusicConfig", new ArrayList<>()))
+          artist |= "MUSIC_PAGE_TYPE_ARTIST".equals(text(page.get("pageType")));
+        if (artist) artists.append(artists.isEmpty() ? "" : ", ").append(t);
+      }
+    }
+    Hit hit = hit(id, runs(title), artists.toString(), seconds);
+    return hit == null ? null : new Song(hit, type);
   }
 
   /** Vídeos de una lista, página a página (100 por página) hasta {@code limit}. */
