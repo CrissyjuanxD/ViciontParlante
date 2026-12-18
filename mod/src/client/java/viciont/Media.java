@@ -2,8 +2,13 @@ package viciont;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import net.minecraft.client.MinecraftClient;
 import org.lwjgl.openal.ALC;
 import org.lwjgl.openal.ALC10;
 import org.lwjgl.openal.EXTThreadLocalContext;
@@ -61,8 +66,7 @@ final class Media {
    * solo para leer datos al añadir una canción, nunca para reproducir.
    */
   static MRL resolve(URI uri, long timeoutMs) throws Exception {
-    MRL mrl = PlayerAPI.mrl(uri);
-    if (mrl.status().regenerable()) mrl = mrl.reload();
+    MRL mrl = request(uri, false);
     if (!mrl.await(timeoutMs)) throw new TimeoutException("WaterMedia tardó demasiado");
     if (!mrl.status().loaded() || mrl.sourceCount() == 0) {
       Throwable cause = mrl.exception();
@@ -75,22 +79,61 @@ final class Media {
   private static boolean warmed;
 
   /**
-   * La primera vez en cada sesión, WaterMedia comprueba si hay un yt-dlp nuevo y el sistema tiene
-   * que arrancarlo en frío (en Windows se descomprime y el antivirus lo revisa). Se hace al abrir
-   * el parlante, mientras el jugador pega el enlace, para que su canción no pague esa espera.
+   * La primera canción de cada sesión de juego paga que WaterMedia prepare yt-dlp (comprueba si hay
+   * versión nueva y el sistema lo arranca en frío; en un PC modesto con Windows son unos 20 s). Se
+   * hace una vez al entrar a un servidor con el parlante, unos segundos después para no estorbar la
+   * carga del mundo, y solo si aún no se ha pedido ninguna canción.
    */
   static synchronized void warmUp() {
     if (warmed) return;
     warmed = true;
     try {
-      PlayerAPI.mrl(URI.create("https://www.youtube.com/watch?v=jNQXAC9IVRw"));
+      CompletableFuture.delayedExecutor(10, TimeUnit.SECONDS, MinecraftClient.getInstance())
+          .execute(
+              () -> {
+                if (!requested.isEmpty()) return;
+                try {
+                  PlayerAPI.mrl(URI.create("https://www.youtube.com/watch?v=jNQXAC9IVRw"));
+                } catch (RuntimeException | LinkageError ignored) {
+                }
+              });
     } catch (RuntimeException | LinkageError ignored) {
     }
   }
 
-  /** Empieza a resolver un enlace en segundo plano, para que la siguiente canción entre al momento. */
+  /** Enlaces que este mod ya ha pedido a WaterMedia (para no esperar antes de abrirlos). */
+  private static final Set<URI> requested = ConcurrentHashMap.newKeySet();
+  /** Enlaces cuyo audio en caché no sonó (YouTube lo rechazó): la próxima vez se piden de nuevo. */
+  private static final Set<URI> stale = ConcurrentHashMap.newKeySet();
+
+  /**
+   * El enlace de WaterMedia para {@code uri}: el que ya tiene en caché o uno nuevo. Si el de la
+   * caché falló, caducó o no llegó a sonar, se pide otra vez.
+   */
+  static MRL request(URI uri, boolean fresh) {
+    MRL mrl = PlayerAPI.mrl(uri);
+    boolean bad = stale.remove(uri);
+    MRL.Status status = mrl.status();
+    if (status != MRL.Status.FETCHING && (fresh || bad || status.regenerable())) mrl = mrl.reload();
+    if (requested.size() > 300) requested.clear();
+    requested.add(uri);
+    return mrl;
+  }
+
+  /** Ya se pidió (o se está pidiendo): abrirlo no lanza otro yt-dlp. */
+  static boolean requested(URI uri) {
+    return requested.contains(uri);
+  }
+
+  /** El audio de este enlace no sonó: que la próxima vez no se use el de la caché. */
+  static void stale(URI uri) {
+    if (stale.size() > 300) stale.clear();
+    stale.add(uri);
+  }
+
+  /** Empieza a resolver un enlace en segundo plano, para que la canción entre al momento. */
   static void preload(URI uri) {
-    PlayerAPI.mrl(uri);
+    request(uri, false);
   }
 
   /** Reproductor solo de audio (sin vídeo) para la primera fuente del enlace. Hilo del cliente. */

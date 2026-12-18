@@ -19,7 +19,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class ParlanteClient implements ClientModInitializer {
-  static final int PROTOCOL = 5;
+  static final int PROTOCOL = 6;
   private static final Logger LOG = LoggerFactory.getLogger("ViciontParlante");
 
   private record Message(byte[] bytes) implements CustomPayload {
@@ -61,15 +61,22 @@ public final class ParlanteClient implements ClientModInitializer {
     }
   }
 
-  /** Envía la cola en partes de diez canciones para no pasar del límite de un paquete. */
-  static void upload(String speaker, List<Track> tracks) {
-    send("qbegin " + speaker);
+  /**
+   * Envía canciones en partes de 25 para no pasar del límite de un paquete. Con {@code append} se
+   * añaden al final de la cola; si no, la sustituyen y empieza por la canción {@code start}.
+   */
+  static void upload(String speaker, List<Track> tracks, boolean append, int start) {
+    send("qbegin " + speaker + (append ? " add" : ""));
     for (int i = 0; i < tracks.size(); i += 25) {
       JsonArray part = new JsonArray();
       for (Track t : tracks.subList(i, Math.min(i + 25, tracks.size()))) part.add(t.json());
       send("qadd " + part);
     }
-    send("qend");
+    send(append || start <= 0 ? "qend" : "qend " + start);
+  }
+
+  static void upload(String speaker, List<Track> tracks) {
+    upload(speaker, tracks, false, 0);
   }
 
   private static void stopAll() {
@@ -173,7 +180,13 @@ public final class ParlanteClient implements ClientModInitializer {
         hellos = 0;
         nextHello = 0;
       }
-      case 8 -> welcomed = true;
+      case 8 -> {
+        welcomed = true;
+        try {
+          Media.warmUp(); // prepara yt-dlp en segundo plano para que la primera canción no espere
+        } catch (LinkageError ignored) {
+        }
+      }
       case 6 -> {
         SpeakerPlayer p = player(text.strip());
         if (p != null) {

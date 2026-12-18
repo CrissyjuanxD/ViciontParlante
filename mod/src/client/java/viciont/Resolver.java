@@ -56,11 +56,19 @@ final class Resolver implements AutoCloseable {
 
   // ---------------------------------------------------------------- enlaces
 
-  CompletableFuture<List<Track>> resolveLink(String link) {
+  /** Canciones de un enlace y la posición por la que empezar (el vídeo de un enlace con lista). */
+  record Loaded(List<Track> tracks, int start) {}
+
+  /**
+   * Lee un enlace. Con {@code play} WaterMedia empieza a preparar el audio de la canción que va a
+   * sonar mientras se leen los datos; con {@code shuffle} no se sabe cuál será, así que solo se
+   * prepara si el enlace es una sola canción.
+   */
+  CompletableFuture<Loaded> resolveLink(String link, boolean play, boolean shuffle) {
     return CompletableFuture.supplyAsync(
         () -> {
           try {
-            return load(link);
+            return load(link, play, shuffle);
           } catch (RuntimeException e) {
             throw e;
           } catch (Exception e) {
@@ -77,7 +85,7 @@ final class Resolver implements AutoCloseable {
     return "";
   }
 
-  List<Track> load(String input) throws Exception {
+  Loaded load(String input, boolean play, boolean shuffle) throws Exception {
     String text = input.strip();
     if (!text.contains("://")) text = "https://" + text;
     URI uri;
@@ -96,11 +104,12 @@ final class Resolver implements AutoCloseable {
               .matcher(path);
       if (!m.matches()) throw new IllegalArgumentException("Enlace de Spotify no admitido");
       List<Track> tracks = spotify(m.group(1), m.group(2));
-      if (!tracks.isEmpty()) prefetch(tracks.getFirst()); // busca y prepara la primera ya
-      return tracks;
+      // Busca y prepara ya la primera, si es la que va a sonar.
+      if (play && !tracks.isEmpty() && (!shuffle || tracks.size() == 1)) prefetch(tracks.getFirst());
+      return new Loaded(tracks, 0);
     }
     if (!Set.of("www.youtube.com", "youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be")
-        .contains(host)) return List.of(file(uri.toASCIIString()));
+        .contains(host)) return new Loaded(List.of(file(uri.toASCIIString())), 0);
     String id =
         host.equals("youtu.be")
             ? path.replaceFirst("^/", "")
@@ -110,23 +119,34 @@ final class Resolver implements AutoCloseable {
     id = id.replaceFirst("[/?#].*$", "");
     String list = query(uri, "list");
     // Un enlace con list= carga la lista. Las mezclas automáticas (RD...) se tratan como vídeo.
+    boolean video = Track.ID.matcher(id).matches();
     if (list.matches("[a-zA-Z0-9_-]{2,100}") && (!list.startsWith("RD") || id.isEmpty())) {
-      if (Track.ID.matcher(id).matches()) Media.preload(watch(id));
+      // «watch?v=X&list=Y» empieza por X, que casi siempre está en la lista.
+      boolean early = play && !shuffle && video;
+      if (early) Media.preload(watch(id));
       List<Track> tracks = new ArrayList<>();
       for (YouTube.Hit hit : youtube.playlist(list, MAX)) tracks.add(track(hit));
-      if (!tracks.isEmpty() && !Track.ID.matcher(id).matches()) Media.preload(watch(tracks.getFirst().id()));
-      if (!tracks.isEmpty() || id.isEmpty()) return tracks;
+      int start = 0;
+      for (int i = 0; video && i < tracks.size(); i++)
+        if (tracks.get(i).id().equals(id)) {
+          start = i;
+          break;
+        }
+      if (play && !tracks.isEmpty() && (!shuffle || tracks.size() == 1)
+          && !(early && tracks.get(start).id().equals(id)))
+        Media.preload(watch(tracks.get(start).id()));
+      if (!tracks.isEmpty() || id.isEmpty()) return new Loaded(tracks, start);
     }
-    if (!Track.ID.matcher(id).matches()) throw new IllegalArgumentException("Enlace no válido");
+    if (!video) throw new IllegalArgumentException("Enlace no válido");
     // WaterMedia empieza a preparar el audio mientras se leen título y duración: quien pega el
     // enlace suele ser el primero en oírlo.
-    Media.preload(watch(id));
+    if (play) Media.preload(watch(id));
     try {
-      return List.of(track(youtube.video(id)));
+      return new Loaded(List.of(track(youtube.video(id))), 0);
     } catch (IllegalArgumentException e) {
       throw e;
     } catch (Exception e) {
-      return List.of(fromWaterMedia(id, e));
+      return new Loaded(List.of(fromWaterMedia(id, e)), 0);
     }
   }
 

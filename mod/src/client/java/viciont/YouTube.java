@@ -42,12 +42,12 @@ final class YouTube {
     return hits;
   }
 
-  /** Vídeos de una lista, página a página (100 por página) hasta {@code limit}. */
+  /** Vídeos de una lista, página a página (unos 70 o 100 por página) hasta {@code limit}. */
   List<Hit> playlist(String list, int limit) throws Exception {
     JsonObject body = new JsonObject();
     body.addProperty("browseId", "VL" + list);
     List<Hit> hits = new ArrayList<>();
-    for (int page = 0; page < 10 && hits.size() < limit; page++) {
+    for (int page = 0; page < 15 && hits.size() < limit; page++) {
       JsonObject response;
       try {
         response = call("browse", body);
@@ -56,6 +56,7 @@ final class YouTube {
         break;
       }
       for (JsonObject v : find(response, "playlistVideoRenderer", new ArrayList<>())) {
+        if (hits.size() >= limit) break;
         if (v.has("isPlayable") && !v.get("isPlayable").getAsBoolean()) continue;
         Hit hit =
             hit(
@@ -64,11 +65,16 @@ final class YouTube {
                 runs(v.get("shortBylineText")),
                 parse(text(v.get("lengthSeconds"))));
         if (hit != null) hits.add(hit);
-        if (hits.size() >= limit) break;
       }
-      String token = "";
-      for (JsonObject c : find(response, "continuationCommand", new ArrayList<>()))
-        if (!(token = text(c.get("token"))).isEmpty()) break;
+      // Formato nuevo de YouTube (finales de 2026): cada vídeo de la lista es un lockupViewModel.
+      // Sin los estantes de «listas relacionadas» que YouTube pone al final.
+      for (JsonObject v : find(response, "lockupViewModel", new ArrayList<>(), "horizontalShelfViewModel")) {
+        if (hits.size() >= limit) break;
+        if (!"LOCKUP_CONTENT_TYPE_VIDEO".equals(text(v.get("contentType")))) continue;
+        Hit hit = lockup(v);
+        if (hit != null) hits.add(hit);
+      }
+      String token = token(response);
       if (token.isEmpty()) break;
       body = new JsonObject();
       body.addProperty("continuation", token);
@@ -157,6 +163,42 @@ final class YouTube {
 
   // ---------------------------------------------------------------- JSON
 
+  /** Vídeo de una lista en el formato nuevo: título, canal y la duración de la miniatura. */
+  private static Hit lockup(JsonObject v) {
+    JsonObject meta = v.get("metadata") instanceof JsonObject m
+        && m.get("lockupMetadataViewModel") instanceof JsonObject l ? l : null;
+    if (meta == null) return null;
+    String title = meta.get("title") instanceof JsonObject t ? text(t.get("content")) : "";
+    String author = "";
+    if (meta.get("metadata") instanceof JsonObject rows
+        && rows.get("contentMetadataViewModel") instanceof JsonObject cm
+        && cm.get("metadataRows") instanceof JsonArray list && !list.isEmpty()
+        && list.get(0) instanceof JsonObject row && row.get("metadataParts") instanceof JsonArray parts
+        && !parts.isEmpty() && parts.get(0) instanceof JsonObject first
+        && first.get("text") instanceof JsonObject t) author = text(t.get("content"));
+    int seconds = 0;
+    for (JsonObject badge : find(v.get("contentImage"), "thumbnailBadgeViewModel", new ArrayList<>())) {
+      String label = text(badge.get("text"));
+      if (label.matches("\\d{1,2}(:\\d{2}){1,2}")) {
+        seconds = clock(label);
+        break;
+      }
+    }
+    return hit(text(v.get("contentId")), title, author, seconds);
+  }
+
+  /** Código para pedir la página siguiente (puede venir dentro de un innertubeCommand). */
+  private static String token(JsonElement response) {
+    for (JsonObject c : find(response, "continuationCommand", new ArrayList<>())) {
+      String token = text(c.get("token"));
+      if (token.isEmpty())
+        for (JsonObject inner : find(c.get("innertubeCommand"), "continuationCommand", new ArrayList<>()))
+          if (!(token = text(inner.get("token"))).isEmpty()) break;
+      if (!token.isEmpty()) return token;
+    }
+    return "";
+  }
+
   private static Hit hit(String id, String title, String author, int seconds) {
     if (!Track.ID.matcher(id).matches() || title.isBlank() || seconds <= 0) return null;
     return new Hit(id, title, author.replaceFirst(" - Topic$", ""), Math.min(seconds, 36000));
@@ -164,12 +206,18 @@ final class YouTube {
 
   /** Todos los objetos con esa clave, en orden, a cualquier profundidad. */
   private static List<JsonObject> find(JsonElement e, String key, List<JsonObject> out) {
+    return find(e, key, out, null);
+  }
+
+  /** Igual, pero sin entrar en los objetos con la clave {@code skip}. */
+  private static List<JsonObject> find(JsonElement e, String key, List<JsonObject> out, String skip) {
     if (e instanceof JsonObject o) {
       for (var entry : o.entrySet()) {
+        if (entry.getKey().equals(skip)) continue;
         if (entry.getKey().equals(key) && entry.getValue() instanceof JsonObject hit) out.add(hit);
-        else find(entry.getValue(), key, out);
+        else find(entry.getValue(), key, out, skip);
       }
-    } else if (e instanceof JsonArray a) for (JsonElement x : a) find(x, key, out);
+    } else if (e instanceof JsonArray a) for (JsonElement x : a) find(x, key, out, skip);
     return out;
   }
 

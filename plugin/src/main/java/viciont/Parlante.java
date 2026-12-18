@@ -26,8 +26,8 @@ import org.bukkit.plugin.java.JavaPlugin;
  */
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
-  static final int PROTOCOL = 5;
-  static final String MOD = "ViciontParlante-Fabric-2.4.3.jar";
+  static final int PROTOCOL = 6;
+  static final String MOD = "ViciontParlante-Fabric-2.5.0.jar";
 
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
@@ -56,11 +56,14 @@ public final class Parlante extends JavaPlugin implements Listener {
 
   private static final class Upload {
     final Speaker s;
+    /** Se añaden al final de la cola en vez de sustituirla. */
+    final boolean append;
     final List<Track> tracks = new ArrayList<>();
     int parts;
 
-    Upload(Speaker s) {
+    Upload(Speaker s, boolean append) {
       this.s = s;
+      this.append = append;
     }
   }
 
@@ -358,6 +361,10 @@ public final class Parlante extends JavaPlugin implements Listener {
       case "searching" -> s.searchingUntil = tick + 600;
       case "searchfail" -> s.searchingUntil = 0;
       case "stop" -> s.clear();
+      case "remove" -> {
+        if (n < 0 || n >= s.list.size()) return;
+        s.remove(n, now);
+      }
       case "pause" -> {
         if (s.active) s.togglePause(now);
         else if (!s.list.isEmpty() && canStart(s, p)) s.play(s.index, s.resumeAt, now);
@@ -383,15 +390,19 @@ public final class Parlante extends JavaPlugin implements Listener {
     refresh(s);
   }
 
-  /** La cola llega en partes: qbegin, varios qadd con hasta diez canciones y qend. */
+  /**
+   * La cola llega en partes: «qbegin <parlante> [add]», varios qadd con hasta 25 canciones y
+   * «qend [canción por la que empezar]». Con add se añaden al final en vez de sustituir la cola.
+   */
   private void upload(Player p, String name, String arg) {
     UUID id = p.getUniqueId();
     switch (name) {
       case "qbegin" -> {
         uploads.remove(id);
+        String[] words = arg.strip().split(" ");
         Speaker s;
         try {
-          s = speakers.get(UUID.fromString(arg.strip()));
+          s = speakers.get(UUID.fromString(words[0]));
         } catch (IllegalArgumentException e) {
           return;
         }
@@ -400,8 +411,8 @@ public final class Parlante extends JavaPlugin implements Listener {
           p.sendMessage("§cEspera un momento antes de cargar otro enlace.");
           return;
         }
-        nextUpload.put(id, tick + 60);
-        uploads.put(id, new Upload(s));
+        nextUpload.put(id, tick + 30);
+        uploads.put(id, new Upload(s, words.length > 1 && words[1].equals("add")));
       }
       case "qadd" -> {
         Upload u = uploads.get(id);
@@ -428,13 +439,25 @@ public final class Parlante extends JavaPlugin implements Listener {
         if (u == null || u.tracks.isEmpty()) return;
         Speaker s = u.s;
         if (speakers.get(s.id) != s || !valid(s, p)) return;
-        if (!s.active && activeCount() >= limit) {
+        boolean starts = !u.append || (!s.active && (s.list.isEmpty() || s.resumeAt == 0));
+        if (starts && !s.active && activeCount() >= limit) {
           s.searchingUntil = 0;
           p.sendMessage("§cHay demasiados parlantes activos.");
           return;
         }
         long now = System.currentTimeMillis();
-        s.replace(u.tracks, now);
+        if (u.append) {
+          int added = s.append(u.tracks, MAX_QUEUE, now);
+          if (added < u.tracks.size())
+            p.sendMessage("§dLa cola está llena (" + MAX_QUEUE + " canciones): se añadieron " + added + ".");
+        } else {
+          int start = 0;
+          try {
+            start = arg.isBlank() ? 0 : Integer.parseInt(arg.strip());
+          } catch (NumberFormatException ignored) {
+          }
+          s.replace(u.tracks, start, now);
+        }
         sync(s, now);
         refresh(s);
       }
@@ -442,17 +465,18 @@ public final class Parlante extends JavaPlugin implements Listener {
     }
   }
 
-  /** «ready <parlante> <sesión> <ms sonando> <duración real ms>»: ese jugador ya oye la canción. */
+  /**
+   * «ready <parlante> <sesión> <ms sonando> <duración real ms>»: ese jugador ya oye la canción (en
+   * silencio y en pausa en el punto de partida). Empieza cuando la tienen todos los cercanos.
+   */
   private void ready(Player p, String arg) {
     String[] parts = arg.split(" ");
-    if (parts.length != 2 && parts.length != 4) return;
+    if (parts.length != 4) return;
     try {
       Speaker s = speakers.get(UUID.fromString(parts[0]));
       if (s == null || !s.listeners.contains(p.getUniqueId())) return;
       long now = System.currentTimeMillis();
-      if (parts.length == 4)
-        s.ready(Integer.parseInt(parts[1]), now, Long.parseLong(parts[2]), Long.parseLong(parts[3]));
-      else s.ready(Integer.parseInt(parts[1]), now);
+      s.ready(p.getUniqueId(), Integer.parseInt(parts[1]), now, Long.parseLong(parts[3]));
       if (s.dirty) {
         sync(s, now);
         refresh(s);

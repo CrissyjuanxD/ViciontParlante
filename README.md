@@ -4,7 +4,17 @@ Música compartida desde el mueble Parlante de OneBlockPlugin para Minecraft Jav
 
 ![Vista previa del parlante con una cola de ejemplo](docs/Parlante.png)
 
-## Cómo funciona (versión 2.4.3)
+## Novedades de la 2.5.0
+
+- **Cargas más rápidas y con menos fallos.** Cada canción de YouTube le cuesta a WaterMedia una ejecución de yt-dlp (de 5 a 10 s en un PC modesto). Las versiones anteriores lanzaban varias a la vez: versiones de reserva a los 6 s, la siguiente canción al cambiar de tema, otra «de repuesto» a los 3 s… y como WaterMedia solo tiene cuatro hilos y no puede cancelarlas, se estorbaban entre sí y cada una tardaba de 15 a 35 s. Además el mod abandonaba el enlace a los 20 s, a veces justo antes de que llegara. Ahora se pide **un enlace cada vez**, igual que ViciontMedia: sin versiones en paralelo, sin cortar a los 20 s (se espera lo que tarde yt-dlp) y la siguiente canción se prepara una sola vez, cuando la actual ya lleva 3 s sonando. Si saltas canciones seguidas, las que pasan en menos de 0,7 s ni se piden.
+- **Si YouTube rechaza el audio (HTTP 403)**, WaterMedia abría el vídeo sin sonido y se quedaba en silencio. Ahora se detecta al instante y se pide un enlace nuevo; si vuelve a fallar, se prueba otra versión.
+- **La barra no avanza hasta que suena para todos.** El servidor espera a que todos los jugadores cercanos tengan la canción sonando (en silencio y en pausa en el punto de partida); si alguno tarda más de 5 s desde el primero, empieza igual y ese jugador entra por donde vaya. Adelantar mientras carga ya no pone el reloj en marcha. Mientras tanto se ve «Esperando al resto…».
+- **Si tú no la oyes pero otros sí**, tu mod lo vuelve a intentar solo hasta 3 veces (a los 15, 30 y 60 s).
+- **Botón «Añadir»**: añade el enlace al final de la cola en lugar de sustituirla, así vas haciendo tu propia lista (también sobre una lista de Spotify ya cargada). Si la lista había terminado, empieza a sonar lo añadido. Para quitar una canción, pasa el ratón por encima en la cola y pulsa la **×**.
+- **Las listas de YouTube vuelven a funcionar.** YouTube cambió el formato de sus listas y las versiones anteriores no leían ningún vídeo. Un enlace `watch?v=…&list=…` empieza por ese vídeo.
+- La preparación de yt-dlp se hace 10 s después de entrar al servidor, y solo si aún no se ha pedido ninguna canción.
+
+## Cómo funciona
 
 YouTube bloquea las IP de servidores y hostings: desde ahí pide «iniciar sesión» o «confirmar que no eres un bot» casi siempre. Por eso las versiones 1.x, que descargaban el audio en el servidor, fallaban.
 
@@ -21,14 +31,14 @@ Desde la 2.2.0 el mod **no incluye ningún reproductor, librería nativa (DLL) n
 - Las canciones cargan en pocos segundos, como los vídeos de WaterMedia. El mod usa WaterMedia igual que ViciontMedia: le pide el enlace, mira en cada tick si ya está listo (sin hilos esperando) y abre el reproductor en cuanto llega.
 - Los vídeos de YouTube traen la imagen y el sonido por separado, y WaterMedia abría siempre la imagen en 1440p aunque el parlante no la dibuje. Desde la 2.4.0 se pide la imagen más pequeña (144p): el audio abre antes, adelantar es más rápido y se gasta mucha menos conexión.
 - **Pausar, reanudar, adelantar, atrasar o reiniciar es instantáneo**: se mueve el mismo reproductor, sin volver a buscar la canción.
-- La canción **no empieza hasta que el audio suena de verdad**: mientras carga, el tiempo y la barra quedan en 0:00. Desde la 2.4.3 el mod solo avisa al servidor cuando el audio ya avanza (no cuando el reproductor dice que está «listo»), así que la barra no se mueve antes de que se oiga nada. Empieza en cuanto el primer jugador cercano la oye; si nadie responde en 30 s, empieza igual.
+- La canción **no empieza hasta que el audio suena de verdad**: mientras carga, el tiempo y la barra quedan en 0:00. Desde la 2.4.3 el mod solo avisa al servidor cuando el audio ya avanza (no cuando el reproductor dice que está «listo»), así que la barra no se mueve antes de que se oiga nada. Desde la 2.5.0 espera a todos los jugadores cercanos (como mucho 5 s desde el primero).
 - **Las canciones suenan hasta el final.** Antes el servidor usaba la duración redondeada que da YouTube o Spotify y podía pasar a la siguiente 2-4 s antes de tiempo. Desde la 2.4.3 el mod le manda la duración real del audio y el servidor espera a que termine.
 - WaterMedia empieza a preparar el audio mientras el mod lee el título y la duración del enlace, así que la primera canción entra antes.
 - En una cola, **la siguiente canción se abre 25 segundos antes** de que acabe la actual (en pausa y sin sonido), y el cambio de canción es inmediato. Solo hay una canción preparada a la vez.
 - **De dónde sale el audio:** un enlace de YouTube o de YouTube Music suena con ese mismo vídeo. Las canciones de Spotify se buscan en YouTube: se elige la versión con la duración más parecida y del mismo artista, se prefiere el «audio oficial» y se evitan las versiones en vivo, remix, 8D, etc. La búsqueda de YouTube Music de la 2.4.2 se ha quitado porque hacía las cargas más lentas y a veces saltaba canciones, y tampoco se fuerza ya ninguna región: YouTube responde según el país de cada jugador. Si la misma búsqueda ya está en marcha (por ejemplo, al precargar la siguiente canción), se espera a esa en lugar de repetirla.
-- Para las canciones de Spotify se buscan varias versiones. Si la primera tarda más de 6 s, se pide también la segunda y suena la que llegue antes. Con un enlace de YouTube concreto no se hace: solo se busca otra versión si ese vídeo no se puede reproducir. Si una versión falla, se pasa a la siguiente sin esperar; si el audio no abre en 7 s, también.
-- **Si nadie cerca puede reproducir una canción, el parlante pasa solo a la siguiente** (avisa en la barra de acción). Tras 5 canciones seguidas que no se pueden reproducir, o si era la última de la lista, se para con «No se pudo reproducir» en lugar de quedarse en rojo sin avanzar. Si otros jugadores sí la oyen, tu mod lo vuelve a intentar a los 20 s.
-- **La primera canción de cada sesión tarda más** porque WaterMedia comprueba si hay un yt-dlp nuevo y el sistema tiene que arrancarlo en frío (en Windows además se descomprime y el antivirus lo revisa). Desde la 2.4.1 ese arranque se hace al abrir el parlante, mientras pegas el enlace.
+- Para las canciones de Spotify se buscan varias versiones y se prueban de una en una. Con un enlace de YouTube concreto solo se busca otra versión si ese vídeo no se puede reproducir. Si el audio no abre en 12 s, se pide de nuevo y luego se pasa a la siguiente versión.
+- **Si nadie cerca puede reproducir una canción, el parlante pasa solo a la siguiente** (avisa en la barra de acción). Tras 5 canciones seguidas que no se pueden reproducir, o si era la última de la lista, se para con «No se pudo reproducir» en lugar de quedarse en rojo sin avanzar. Si otros jugadores sí la oyen, tu mod lo vuelve a intentar a los 15, 30 y 60 s.
+- **La primera canción de cada sesión tarda más** porque WaterMedia comprueba si hay un yt-dlp nuevo y el sistema tiene que arrancarlo en frío (en Windows además se descomprime y el antivirus lo revisa). Desde la 2.5.0 ese arranque se hace 10 s después de entrar al servidor.
 - En la pantalla se ve en qué paso va: «Buscando canción…» (solo las de Spotify, menos de un segundo), «Preparando audio…» (WaterMedia saca el enlace del audio con yt-dlp) y «Cargando audio…» (se abre el audio).
 - Ya no hay «cortes raros» al sincronizar: antes el mod corregía cualquier desfase de más de 0,3 s saltando en la canción, y cada salto se oía como un corte. Ahora solo corrige si el desfase pasa de 2 s.
 - Si el audio se queda en silencio mientras debería sonar (por un tirón del juego, de la red o de OpenAL), el mod lo detecta y lo reanuda solo en un par de segundos; si vuelve a pasar enseguida, reabre el audio en el mismo punto.
@@ -51,19 +61,19 @@ WaterMedia tiene su propia caché de red: guarda en la carpeta temporal del sist
 
 ## Instalación
 
-1. **Servidor:** apaga el servidor. Usa Java 21, Paper 1.21.11 y OneBlockPlugin. Retira el JAR anterior de ViciontParlante y coloca **ViciontParlante-Paper-2.4.3.jar** en `plugins/`. Se respeta `plugins/ViciontParlante/config.yml`.
+1. **Servidor:** apaga el servidor. Usa Java 21, Paper 1.21.11 y OneBlockPlugin. Retira el JAR anterior de ViciontParlante y coloca **ViciontParlante-Paper-2.5.0.jar** en `plugins/`. Se respeta `plugins/ViciontParlante/config.yml`.
 2. **Jugadores:** cada jugador que quiera escuchar necesita, en `mods/`:
    - Fabric Loader 0.19.3 o posterior y Fabric API para 1.21.11.
    - **[WaterMedia](https://modrinth.com/mod/watermedia) 3.x** con sus binarios (*WaterMedia Binaries*). Si ya tienes un mod de vídeo que usa WaterMedia, ya lo tienes.
-   - **ViciontParlante-Fabric-2.4.3.jar**. Retira las versiones anteriores: el servidor avisa si alguien entra con una que no es compatible.
+   - **ViciontParlante-Fabric-2.5.0.jar**. Retira las versiones anteriores: el servidor avisa si alguien entra con una que no es compatible.
 
-**Actualiza los dos a la vez.** La 2.4.3 cambia el protocolo (del 4 al 5) para mandar la duración real de cada canción: un mod 2.4.2 no funciona con el plugin 2.4.3 ni al revés, y el servidor avisa a quien entre con una versión que no es compatible.
+**Actualiza los dos a la vez.** La 2.5.0 cambia el protocolo (del 5 al 6) por el botón «Añadir» y la espera a todos los jugadores: un mod 2.4.x no funciona con el plugin 2.5.0 ni al revés, y el servidor avisa a quien entre con una versión que no es compatible.
 
 Si vienes de 1.2.x o 1.3.x: la carpeta `plugins/ViciontParlante/bin/` y el archivo `youtube-cookies.txt` ya no se usan. Si subiste cookies, retíralas del hosting y cierra esa sesión desde tu cuenta.
 
 ## Uso
 
-Haz clic derecho sobre un Parlante de la tienda de muebles. Pega un enlace y pulsa **Cargar** o Intro. Mayús + clic derecho conserva la recogida del mueble.
+Haz clic derecho sobre un Parlante de la tienda de muebles. Pega un enlace y pulsa **Cargar** o Intro para sustituir la cola, o **Añadir** para ponerlo al final. Para quitar una canción de la cola, pasa el ratón por encima y pulsa la **×**. Mayús + clic derecho conserva la recogida del mueble.
 
 - Funcionan enlaces de YouTube y YouTube Music (vídeos, `youtu.be`, shorts y listas con `list=`), de Spotify (canciones, álbumes y listas públicas) y enlaces HTTPS directos a archivos de audio.
 - Con Spotify, el mod lee título, artista, duración y portada, y busca en YouTube la versión que mejor coincide (prioriza audio oficial con la misma duración y evita versiones en vivo, remix, 8D, etc.).
@@ -104,5 +114,5 @@ En la pantalla del parlante aparece en rojo el motivo si un jugador no puede rep
 
 Con JDK 21:
 
-- Plugin: `mvn clean package` en `plugin/` → `target/ViciontParlante-Paper-2.4.3.jar`.
-- Mod: `./gradlew build` (o `gradlew.bat build`) en `mod/` → `build/libs/ViciontParlante-Fabric-2.4.3.jar` (no el que termina en `-sources`).
+- Plugin: `mvn clean package` en `plugin/` → `target/ViciontParlante-Paper-2.5.0.jar`.
+- Mod: `./gradlew build` (o `gradlew.bat build`) en `mod/` → `build/libs/ViciontParlante-Fabric-2.5.0.jar` (no el que termina en `-sources`).

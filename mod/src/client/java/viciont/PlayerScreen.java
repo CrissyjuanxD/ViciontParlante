@@ -37,14 +37,14 @@ final class PlayerScreen extends Screen {
   private final List<Integer> shown = new ArrayList<>();
   private TextFieldWidget field, filter;
   private JsonObject state = new JsonObject();
-  private boolean art, searching, dragging;
+  private boolean art, searching, adding, dragging;
   private String cover = "", notice;
+  private long noticeUntil;
   private int x, y, mx, my, scroll, lastIndex = -1;
   private float scale = 1;
 
   PlayerScreen() {
     super(Text.literal("ViciontParlante"));
-    Media.warmUp();
   }
 
   private String str(String k) {
@@ -69,7 +69,7 @@ final class PlayerScreen extends Screen {
     String query = filter == null ? "" : filter.getText();
     field =
         addDrawableChild(
-            new TextFieldWidget(textRenderer, x + 17, y + 30, 366, 12, Text.literal("Enlace")));
+            new TextFieldWidget(textRenderer, x + 17, y + 30, 310, 12, Text.literal("Enlace")));
     field.setDrawsBackground(false);
     field.setMaxLength(800);
     field.setPlaceholder(Text.literal("Pega un enlace de YouTube, Spotify o MP3"));
@@ -172,6 +172,10 @@ final class PlayerScreen extends Screen {
   @Override
   public void tick() {
     if (str("vid").isEmpty()) refreshCover();
+    if (noticeUntil != 0 && System.currentTimeMillis() > noticeUntil) {
+      noticeUntil = 0;
+      notice = null;
+    }
   }
 
   private void clearArt() {
@@ -191,36 +195,64 @@ final class PlayerScreen extends Screen {
     return false;
   }
 
-  /** El enlace se resuelve en este PC y el servidor solo recibe la cola resultante. */
-  private void load() {
+  /**
+   * El enlace se resuelve en este PC y el servidor solo recibe las canciones. «Cargar» sustituye la
+   * cola; «Añadir» las pone al final, para ir haciendo tu propia lista.
+   */
+  private void load(boolean append) {
     String link = field.getText().strip();
     String target = str("sp");
     if (!on("edit") || link.isEmpty() || searching || target.isEmpty()) return;
+    int room = Resolver.MAX - songs.size();
+    if (append && room <= 0) {
+      say("La cola está llena (" + Resolver.MAX + ")");
+      return;
+    }
     setFocused(null);
     searching = true;
-    notice = "Buscando música…";
-    ParlanteClient.send("searching");
+    adding = append;
+    noticeUntil = 0;
+    notice = append ? "Añadiendo…" : "Buscando música…";
+    if (!append || songs.isEmpty()) ParlanteClient.send("searching");
+    // Solo se prepara el audio si lo que se carga va a sonar ya.
     Resolver.get()
-        .resolveLink(link)
+        .resolveLink(link, !append || songs.isEmpty(), on("shuffle"))
         .whenComplete(
-            (tracks, error) ->
+            (loaded, error) ->
                 client.execute(
                     () -> {
                       searching = false;
-                      if (error != null || tracks.isEmpty()) {
-                        notice = error != null ? Resolver.describe(error) : "Sin canciones públicas";
+                      if (error != null || loaded.tracks().isEmpty()) {
+                        say(error != null ? Resolver.describe(error) : "Sin canciones públicas");
                         ParlanteClient.send("searchfail");
                         return;
                       }
-                      notice = null;
-                      ParlanteClient.upload(target, tracks);
+                      List<Track> tracks = loaded.tracks();
+                      if (!append) {
+                        notice = null;
+                        ParlanteClient.upload(target, tracks, false, loaded.start());
+                        return;
+                      }
+                      int space = Math.max(1, Resolver.MAX - songs.size());
+                      if (tracks.size() > space) tracks = tracks.subList(0, space);
+                      ParlanteClient.upload(target, tracks, true, 0);
+                      if (field.getText().strip().equals(link)) field.setText("");
+                      say(tracks.size() == 1
+                          ? "Añadida: " + tracks.getFirst().title()
+                          : tracks.size() + " canciones añadidas");
                     }));
+  }
+
+  /** Aviso que se borra solo a los pocos segundos. */
+  private void say(String text) {
+    notice = text;
+    noticeUntil = System.currentTimeMillis() + 4000;
   }
 
   @Override
   public boolean keyPressed(KeyInput key) {
     if (field.isFocused() && (key.key() == 257 || key.key() == 335)) {
-      load();
+      load(false);
       return true;
     }
     return super.keyPressed(key);
@@ -382,7 +414,8 @@ final class PlayerScreen extends Screen {
       Set.of("Reproduciendo", "En pausa", "Listo", "En espera", "Fin de la lista", "Tu música", "Oyente");
 
   private static boolean good(String status) {
-    return status == null || status.isEmpty() || status.endsWith("…") || FINE.contains(status);
+    return status == null || status.isEmpty() || status.endsWith("…") || FINE.contains(status)
+        || status.startsWith("Añadida: ") || status.endsWith(" canciones añadidas");
   }
 
   private String time(int seconds) {
@@ -453,14 +486,24 @@ final class PlayerScreen extends Screen {
       int index = shown.get(scroll + r), b = LIST_Y + r * ROW;
       Song song = songs.get(index);
       boolean active = index == num("index");
+      // Con el ratón encima, una × a la derecha quita la canción (va antes que la fila al pulsar).
+      boolean over = on("edit") && !dragging && mx >= 215 && mx < 432 && my >= b && my < b + ROW;
+      boolean remove = over && area(419, b, 13, ROW, true, k -> ParlanteClient.send("remove " + index));
       boolean hot = area(215, b, 217, ROW, on("edit"), k -> ParlanteClient.send("pick " + index));
       if (hot || active) rect(c, 215, b, 217, ROW - 1, hot ? 0xff4c395d : 0xff382944);
       if (active) rect(c, 215, b, 2, ROW - 1, LILAC);
       String number = String.valueOf(index + 1);
       label(c, number, 238 - textRenderer.getWidth(number), b + 2, active ? LILAC : 0xff7d7689, 24);
       String length = song.seconds() > 0 ? time(song.seconds()) : "";
-      int end = 430 - textRenderer.getWidth(length);
+      int end = (over ? 417 : 430) - textRenderer.getWidth(length);
       label(c, length, end, b + 2, GRAY, 40);
+      if (over) {
+        int color = remove ? 0xffff8686 : 0xff9a92a8;
+        for (int i = 0; i < 5; i++) {
+          rect(c, 423 + i, b + 3 + i, 1, 1, color);
+          rect(c, 423 + i, b + 7 - i, 1, 1, color);
+        }
+      }
       int left = 243, room = end - 6 - left;
       String title = song.title();
       if (textRenderer.getWidth(title) > room) title = textRenderer.trimToWidth(title, room - 9) + "…";
@@ -516,10 +559,19 @@ final class PlayerScreen extends Screen {
       rect(c, 433 + i, 9 + i, 2, 1, color);
       rect(c, 433 + i, 15 - i, 2, 1, color);
     }
-    boolean loadHot = area(391, 23, 52, 21, on("edit"), i -> load());
+    // Separador como el de la carcasa entre el enlace y «Añadir».
+    rect(c, 331, 25, 2, 17, 0xff090b0e);
+    rect(c, 333, 24, 3, 19, 0xff303135);
+    rect(c, 336, 25, 2, 17, 0xff090b0e);
+    boolean addHot = area(336, 23, 52, 21, on("edit"), i -> load(true));
+    rect(c, 338, 25, 48, 16, addHot ? 0xff593d73 : 0xff39294f);
+    rect(c, 339, 25, 46, 1, addHot ? WHITE : on("edit") ? LILAC : 0xff5b5466);
+    String add = searching && adding ? "…" : "Añadir";
+    label(c, add, 362 - textRenderer.getWidth(add) / 2, 30, on("edit") ? PINK : 0xff6f6880, 46);
+    boolean loadHot = area(391, 23, 52, 21, on("edit"), i -> load(false));
     rect(c, 393, 25, 48, 16, loadHot ? 0xff593d73 : 0xff39294f);
     rect(c, 394, 25, 46, 1, loadHot ? WHITE : LILAC);
-    String button = searching ? "…" : on("edit") ? "Cargar" : "Oyente";
+    String button = searching && !adding ? "…" : on("edit") ? "Cargar" : "Oyente";
     label(c, button, 417 - textRenderer.getWidth(button) / 2, 30, LILAC, 46);
     display(c);
     key(c, 35, "prev");
