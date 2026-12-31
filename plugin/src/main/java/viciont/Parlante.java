@@ -15,6 +15,8 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
+  // Cada plugin guarda sus muebles con su propio nombre
+  private static final String[] FURNITURE = {"viciont", "quasoplugin"};
   private final Map<UUID, Speaker> speakers = new HashMap<>();
   private final Map<UUID, View> views = new HashMap<>();
   private final Set<UUID> clients = new HashSet<>();
@@ -23,6 +25,18 @@ public final class Parlante extends JavaPlugin implements Listener {
   private int maxRadius, limit;
   private long tick;
   private String lastPlaybackError;
+  private String lights = "";
+  private boolean connected;
+  private final List<Show> shows = new ArrayList<>();
+  // Lo último que se buscó: una canción que se repite no se busca otra vez
+  private final Map<String, Music.Track> known =
+      Collections.synchronizedMap(
+          new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Music.Track> e) {
+              return size() > 50;
+            }
+          });
 
   private void report(PlaybackError error) {
     lastPlaybackError = error.status + " — " + error.getMessage();
@@ -49,6 +63,7 @@ public final class Parlante extends JavaPlugin implements Listener {
             });
     maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
     limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
+    prepareLights();
     Bukkit.getPluginManager().registerEvents(this, this);
     Bukkit.getMessenger().registerOutgoingPluginChannel(this, CHANNEL);
     Bukkit.getMessenger()
@@ -61,16 +76,96 @@ public final class Parlante extends JavaPlugin implements Listener {
     Bukkit.getScheduler().runTaskTimer(this, this::update, 1, 1);
   }
 
+  private void prepareLights() {
+    if (!Bukkit.getPluginManager().isPluginEnabled("ViciontEffects")) return;
+    String effect = getConfig().getString("luces", "conciertos/disco");
+    try {
+      RadioEfectos.conectar(this);
+      connected = true;
+      if (effect.isBlank()) return;
+      if (Luces.preparar(this, effect)) lights = effect;
+      else getLogger().warning("El efecto " + effect + " no está en ViciontEffects. Parlantes sin luces.");
+    } catch (RuntimeException | LinkageError e) {
+      getLogger().warning("No se pudo conectar con ViciontEffects: " + e);
+    }
+  }
+
   public void onDisable() {
     speakers.values().forEach(Speaker::halt);
+    speakers.values().forEach(s -> s.shine(false));
+    if (connected && Bukkit.getPluginManager().isPluginEnabled("ViciontEffects"))
+      RadioEfectos.quitar();
+    shows.forEach(s -> s.stream.close());
+    shows.clear();
     workers.shutdownNow();
     if (music != null) music.close();
   }
 
+  private Music.Track find(String link) throws Exception {
+    String song = Music.single(link);
+    if (song == null) throw new PlaybackError("ese enlace no sirve", "Enlace no admitido", false);
+    Music.Track track = known.get(song);
+    if (track != null) return track;
+    var tracks = music.load(song);
+    if (tracks.isEmpty())
+      throw new PlaybackError("no se puede ver sin permiso", "Sin canciones públicas", false);
+    known.put(song, tracks.getFirst());
+    return tracks.getFirst();
+  }
+
+  private static String why(Throwable e) {
+    if (e instanceof PlaybackError p) return p.status;
+    if (e instanceof java.net.http.HttpTimeoutException) return "tardó demasiado";
+    return "no se pudo leer el enlace (" + e.getClass().getSimpleName() + ")";
+  }
+
+  void look(String link, Consumer<Music.Track> ok, Consumer<String> fail) {
+    workers.execute(
+        () -> {
+          Runnable answer;
+          try {
+            var track = find(link);
+            answer = () -> ok.accept(track);
+          } catch (Exception | LinkageError e) {
+            String text = why(e);
+            answer = () -> fail.accept(text);
+          }
+          if (isEnabled()) Bukkit.getScheduler().runTask(this, answer);
+        });
+  }
+
+  Show show(
+      String link,
+      double second,
+      double volume,
+      java.util.function.Supplier<? extends Collection<? extends Player>> audience) {
+    var show = new Show(music.new Stream(), second, volume, audience);
+    shows.add(show);
+    workers.execute(
+        () -> {
+          try {
+            var track = find(link);
+            var playing = show.stream.start(track, second);
+            // De Spotify ya se sabe qué vídeo es: la próxima vez empieza antes
+            known.put(Music.single(link), playing);
+            show.ready = true;
+          } catch (InterruptedException e) {
+            // La quitaron antes de que cargara
+          } catch (Exception | LinkageError e) {
+            show.failure = why(e);
+            if (e instanceof PlaybackError p) report(p);
+          }
+        });
+    return show;
+  }
+
   static String tag(Entity entity, String key) {
-    return entity
-        .getPersistentDataContainer()
-        .get(new NamespacedKey("quasoplugin", key), PersistentDataType.STRING);
+    var data = entity.getPersistentDataContainer();
+    for (String plugin : FURNITURE) {
+      String value = data.get(new NamespacedKey(plugin, key), PersistentDataType.STRING);
+      if (value != null) return value;
+    }
+    return null;
   }
 
   private boolean valid(Speaker s, Player p) {
@@ -100,7 +195,7 @@ public final class Parlante extends JavaPlugin implements Listener {
       p.sendMessage("§dInstala ViciontParlante en tu cliente para escuchar música.");
       return;
     }
-    Speaker s = speakers.computeIfAbsent(id, k -> new Speaker(d));
+    Speaker s = speakers.computeIfAbsent(id, k -> new Speaker(d, hit.getLocation()));
     if (!valid(s, p)) return;
     View view = new View(s);
     view.page = s.index / 5;
@@ -155,6 +250,7 @@ public final class Parlante extends JavaPlugin implements Listener {
       case "page" -> v.page = Math.clamp(n, 0, Math.max(0, (s.list.size() - 1) / 5));
       case "radius" -> s.radius = Math.clamp(n, 3, maxRadius);
       case "volume" -> s.volume = Math.clamp(n, 0, 100);
+      case "lights" -> s.lit = !lights.isEmpty() && !s.lit;
       case "shuffle" -> {
         s.shuffle = !s.shuffle;
         s.remaining.clear();
@@ -226,12 +322,37 @@ public final class Parlante extends JavaPlugin implements Listener {
     int index, frame, version, stalls, failures;
     long nextLoad, nextAction, idle;
     boolean shuffle, paused, loading;
+    boolean lit = getConfig().getBoolean("luces-encendidas", false);
+    Luces shining;
+    final Location floor;
     String cover = "", status = "En espera";
     Music.Stream stream;
     Future<?> task;
 
-    Speaker(ItemDisplay d) {
+    Speaker(ItemDisplay d, Location floor) {
       display = d;
+      this.floor = floor;
+    }
+
+    // Las luces duran lo que la música: se apagan en pausa y siguen de una canción a otra.
+    void shine(boolean on) {
+      if (lights.isEmpty()) return;
+      try {
+        if (shining != null && !shining.encendidas()) {
+          shining = null;
+          lit = false;
+        } else if (on && shining == null) {
+          shining = Luces.encender(lights, floor);
+          if (shining == null) lit = false;
+        } else if (!on && shining != null) {
+          shining.apagar();
+          shining = null;
+        }
+      } catch (RuntimeException | LinkageError e) {
+        shining = null;
+        lit = false;
+        getLogger().warning("Fallaron las luces de ViciontEffects: " + e);
+      }
     }
 
     boolean busy() {
@@ -436,9 +557,11 @@ public final class Parlante extends JavaPlugin implements Listener {
       Speaker s = it.next();
       if (!s.display.isValid() || s.idle > 12000) {
         s.halt();
+        s.shine(false);
         it.remove();
         continue;
       }
+      s.shine(s.lit && s.busy() && !s.paused);
       if (tick % 20 == 0) {
         boolean watched = views.values().stream().anyMatch(v -> v.s == s);
         s.idle = watched || (s.busy() && !s.paused) ? 0 : s.idle + 20;
@@ -446,22 +569,33 @@ public final class Parlante extends JavaPlugin implements Listener {
       byte[] pcm = s.sample();
       if (pcm == null || s.volume == 0) continue;
       Location pos = s.display.getLocation();
-      for (Player p : pos.getWorld().getNearbyPlayers(pos, s.radius)) {
-        if (!clients.contains(p.getUniqueId())) continue;
-        double gain = (1 - p.getLocation().distance(pos) / s.radius) * s.volume / 100.0;
-        if (gain <= 0) continue;
-        byte[] out = audio.computeIfAbsent(p, k -> new byte[2401]);
-        out[0] = 1;
-        for (int i = 0; i + 1 < pcm.length; i += 2) {
-          int value = (pcm[i] & 255) + (pcm[i + 1] << 8);
-          int old = (out[i + 1] & 255) + (out[i + 2] << 8);
-          int mixed = Math.clamp(old + Math.round(value * gain), -32768, 32767);
-          out[i + 1] = (byte) mixed;
-          out[i + 2] = (byte) (mixed >> 8);
-        }
+      for (Player p : pos.getWorld().getNearbyPlayers(pos, s.radius))
+        mix(audio, p, pcm, (1 - p.getLocation().distance(pos) / s.radius) * s.volume / 100, 1);
+    }
+    for (var it = shows.iterator(); it.hasNext(); ) {
+      Show s = it.next();
+      byte[] pcm = s.over() ? null : s.sample();
+      if (pcm != null) for (Player p : s.listeners()) mix(audio, p, pcm, s.gain(), 5);
+      if (s.over()) {
+        s.stream.close();
+        it.remove();
       }
     }
     audio.forEach((p, bytes) -> p.sendPluginMessage(this, CHANNEL, bytes));
+  }
+
+  // kind: 1, de un parlante; 5, de un efecto, que en el mod usa otro volumen.
+  private void mix(Map<Player, byte[]> audio, Player p, byte[] pcm, double gain, int kind) {
+    if (gain <= 0 || !clients.contains(p.getUniqueId())) return;
+    byte[] out = audio.computeIfAbsent(p, k -> new byte[2401]);
+    out[0] = (byte) Math.max(out[0], kind);
+    for (int i = 0; i + 1 < pcm.length; i += 2) {
+      int value = (pcm[i] & 255) + (pcm[i + 1] << 8);
+      int old = (out[i + 1] & 255) + (out[i + 2] << 8);
+      int mixed = Math.clamp(old + Math.round(value * gain), -32768, 32767);
+      out[i + 1] = (byte) mixed;
+      out[i + 2] = (byte) (mixed >> 8);
+    }
   }
 
   private void send(Player p, View v, boolean open) {
@@ -476,6 +610,7 @@ public final class Parlante extends JavaPlugin implements Listener {
     o.addProperty("time", s.frame / 20);
     o.addProperty("playing", s.busy() && !s.paused);
     o.addProperty("shuffle", s.shuffle);
+    if (!lights.isEmpty()) o.addProperty("lights", s.lit);
     o.addProperty("size", s.list.size());
     v.page = Math.min(v.page, Math.max(0, (s.list.size() - 1) / 5));
     o.addProperty("page", v.page);

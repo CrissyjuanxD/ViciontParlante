@@ -1,0 +1,62 @@
+# Publica la release sola al subir un .jar nuevo a la carpeta descargas.
+# Si se vuelve a subir la misma versión, solo se cambian los archivos de su release.
+name: releases
+
+on:
+  push:
+    paths:
+      - 'descargas/**'
+      - '.github/workflows/releases.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: releases
+
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Publicar la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          todos=(descargas/*.jar)
+          if [ ${#todos[@]} -eq 0 ]; then echo "No hay ningún .jar en descargas"; exit 0; fi
+
+          # Las versiones viejas pueden quedarse en la carpeta: de cada .jar se publica solo la última
+          mapfile -t jars < <(printf '%s\n' "${todos[@]}" | sort -V | awk '{ n = $0; sub(/(-[0-9]+(\.[0-9]+)+)+\.jar$/, "", n); u[n] = $0 } END { for (n in u) print u[n] }' | sort)
+
+          # La versión sale del nombre: viciontguis-1.21.11-2.0.0.jar es la 2.0.0 para Minecraft 1.21.11
+          version=$(for j in "${jars[@]}"; do basename "$j" .jar | grep -oE '[0-9]+(\.[0-9]+)+$' || true; done | sort -V | tail -1)
+          mc=$(for j in "${jars[@]}"; do basename "$j" .jar | sed -nE 's/.*-([0-9]+(\.[0-9]+)+)-[0-9]+(\.[0-9]+)+$/\1/p'; done | sort -V | tail -1)
+          if [ -z "$version" ]; then echo "::error::El nombre del .jar tiene que acabar en su versión, como mimod-1.0.0.jar"; exit 1; fi
+          tag="${mc:-v}${mc:+-}$version"
+          titulo="${GITHUB_REPOSITORY#*/} $version${mc:+ para Minecraft $mc}"
+
+          {
+            for j in "${jars[@]}"; do
+              n=$(basename "$j")
+              if unzip -l "$j" fabric.mod.json > /dev/null; then echo "- \`$n\`: el mod, va en \`mods/\`"
+              elif unzip -l "$j" plugin.yml > /dev/null || unzip -l "$j" paper-plugin.yml > /dev/null; then echo "- \`$n\`: el plugin, va en \`plugins/\`"
+              else echo "- \`$n\`"; fi
+            done
+            antes=$(git tag --merged HEAD --sort=-creatordate | grep -vxF "$tag" | head -1 || true)
+            cambios=${antes:+$(git log --no-merges --format='- %s' "$antes..HEAD")}
+            if [ -n "$cambios" ]; then printf '\n## Cambios\n\n%s\n' "$cambios"; fi
+          } > notas.md
+          cat notas.md
+
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release view "$tag" --json assets --jq '.assets[].name' | while read -r viejo; do
+              [ -e "descargas/$viejo" ] || gh release delete-asset "$tag" "$viejo" --yes
+            done
+            gh release upload "$tag" "${jars[@]}" --clobber
+          else
+            gh release create "$tag" "${jars[@]}" --target "$GITHUB_SHA" --title "$titulo" --notes-file notas.md
+          fi

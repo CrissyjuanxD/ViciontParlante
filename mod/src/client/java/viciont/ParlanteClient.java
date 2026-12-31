@@ -4,11 +4,15 @@ import com.google.gson.JsonParser;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 import javax.sound.sampled.*;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.*;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.network.RegistryByteBuf;
 import net.minecraft.network.codec.PacketCodec;
 import net.minecraft.network.packet.CustomPayload;
@@ -34,6 +38,8 @@ public final class ParlanteClient implements ClientModInitializer {
     }
   }
 
+  // La canción de un efecto de ViciontEffects, no la de un parlante
+  private static final int SHOW = 5;
   private boolean joined;
   private final ArrayBlockingQueue<byte[]> audio = new ArrayBlockingQueue<>(6);
   private volatile boolean unavailable;
@@ -68,20 +74,10 @@ public final class ParlanteClient implements ClientModInitializer {
           var client = context.client();
           var bytes = msg.bytes();
           if (bytes.length < 1) return;
-          if (bytes[0] == 1 && bytes.length == 2401) {
-            float gain =
-                client.options.getSoundVolume(SoundCategory.MASTER)
-                    * client.options.getSoundVolume(SoundCategory.MUSIC);
-            if (gain <= 0) return;
-            byte[] pcm = Arrays.copyOfRange(bytes, 1, bytes.length);
-            for (int i = 0; i < pcm.length; i += 2) {
-              int v = Math.round(((pcm[i] & 255) + (pcm[i + 1] << 8)) * gain);
-              pcm[i] = (byte) v;
-              pcm[i + 1] = (byte) (v >> 8);
-            }
-            if (!audio.offer(pcm)) {
+          if ((bytes[0] == 1 || bytes[0] == SHOW) && bytes.length == 2401) {
+            if (!audio.offer(bytes)) {
               audio.poll();
-              audio.offer(pcm);
+              audio.offer(bytes);
             }
             return;
           }
@@ -130,6 +126,33 @@ public final class ParlanteClient implements ClientModInitializer {
     sampled = System.nanoTime();
   }
 
+  // El volumen de cada uno, cuando ya se analizó: con la música bajita las luces se mueven igual.
+  private static void soften(byte[] pcm, boolean show) {
+    var options = MinecraftClient.getInstance().options;
+    float gain =
+        options.getSoundVolume(SoundCategory.MASTER)
+            * options.getSoundVolume(show ? SoundCategory.RECORDS : SoundCategory.MUSIC);
+    // La de un efecto, como las que son un archivo: con su propio volumen en ViciontEffects
+    if (show && shared("vicionteffects:volumen") instanceof Supplier<?> s && s.get() instanceof Float f)
+      gain *= f;
+    for (int i = 0; i < pcm.length; i += 2) {
+      int v = Math.round(((pcm[i] & 255) + (pcm[i + 1] << 8)) * gain);
+      pcm[i] = (byte) v;
+      pcm[i + 1] = (byte) (v >> 8);
+    }
+  }
+
+  private static Object shared(String key) {
+    return FabricLoader.getInstance().getObjectShare().get(key);
+  }
+
+  // Le pasa el trozo a ViciontEffects, si está, con el momento en que se va a oír.
+  @SuppressWarnings("unchecked")
+  private static void share(byte[] pcm, long heard) {
+    if (shared("vicionteffects:en_vivo") instanceof BiConsumer<?, ?> lights)
+      ((BiConsumer<byte[], Long>) lights).accept(pcm, heard);
+  }
+
   private void listen() {
     var format = new AudioFormat(24000, 16, 1, true, false);
     while (true) {
@@ -140,9 +163,15 @@ public final class ParlanteClient implements ClientModInitializer {
           line.open(format, 9600);
           unavailable = false;
           line.start();
+          // Un poco de margen: si un paquete se retrasa, no se corta
+          line.write(new byte[4800], 0, 4800);
           while (current == session && frame != null) {
-            spectrum(frame);
-            line.write(frame, 0, frame.length);
+            byte[] pcm = Arrays.copyOfRange(frame, 1, frame.length);
+            int waiting = line.getBufferSize() - line.available();
+            share(pcm, System.nanoTime() + waiting * 1_000_000_000L / 48000);
+            soften(pcm, frame[0] == SHOW);
+            spectrum(pcm);
+            line.write(pcm, 0, pcm.length);
             frame = audio.poll(750, java.util.concurrent.TimeUnit.MILLISECONDS);
           }
         }

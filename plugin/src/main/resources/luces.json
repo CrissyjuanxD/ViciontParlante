@@ -1,0 +1,184 @@
+{
+ "duracion": 80,
+ "repite": true,
+ "alcance": 64,
+ "cancion": "@parlante",
+ "paletas_mezcla": 2,
+ "nota": "Sigue lo que suene en un Parlante. Las luces del Parlante usan este",
+ "paletas": [
+  [
+   0,
+   "#A03DFF",
+   "#FF5AC8",
+   "#140628"
+  ],
+  [
+   16,
+   "#40C8FF",
+   "#9B5AFF",
+   "#061028"
+  ],
+  [
+   32,
+   "#FF4F9A",
+   "#FFB04A",
+   "#28061A"
+  ],
+  [
+   48,
+   "#50FFC0",
+   "#4F8BFF",
+   "#041C1C"
+  ],
+  [
+   64,
+   "#FF5AF0",
+   "#50E0FF",
+   "#1C0428"
+  ],
+  [
+   78,
+   "#A03DFF",
+   "#FF5AC8",
+   "#140628"
+  ]
+ ],
+ "piezas": [
+  {
+   "tipo": "suelo",
+   "nombre": "Pista de baldosas",
+   "estilo": "celdas",
+   "brillo": 0.6,
+   "y": 0.06,
+   "radio": 9,
+   "centro_plano": 9,
+   "ola_alto": 0,
+   "ola_largo": 12,
+   "con_musica": 0,
+   "velocidad": 1.4,
+   "relleno": 0.75,
+   "opacidad": "0.35+0.6*volumen",
+   "entrada": 1,
+   "salida": 0.6
+  },
+  {
+   "tipo": "disco",
+   "nombre": "Pulso en el suelo",
+   "estilo": "onda",
+   "y": 0.12,
+   "radio": 10,
+   "progreso": "1-golpe^0.4",
+   "opacidad": "golpe^0.4",
+   "color": "2",
+   "entrada": 0.5,
+   "salida": 0.3
+  },
+  {
+   "tipo": "disco",
+   "nombre": "Rueda de la música",
+   "estilo": "rueda",
+   "y": 0.14,
+   "radio": 2.4,
+   "con_musica": 1,
+   "brillo": 1.2,
+   "entrada": 0.6,
+   "salida": 0.4
+  },
+  {
+   "tipo": "barras",
+   "nombre": "Barras",
+   "radio": 8.6,
+   "y": 0.1,
+   "cantidad": 64,
+   "alto": 3.4,
+   "ancho": 0.6,
+   "trozos": 0,
+   "entrada": 1,
+   "salida": 0.5
+  },
+  {
+   "tipo": "haz",
+   "nombre": "Láseres",
+   "copias": 10,
+   "reparto_radio": 0,
+   "reparto": "circulo",
+   "y": 1.1,
+   "giro": "i*36+t*22",
+   "inclinacion": "32+26*sen(t*70+i*72)",
+   "largo": 16,
+   "ancho": "0.05+0.09*bajo",
+   "opacidad": "0.1+0.9*volumen",
+   "pulso_con": "golpe",
+   "pulso": 0.6,
+   "entrada": 0.6,
+   "salida": 0.4
+  },
+  {
+   "tipo": "haz",
+   "nombre": "Focos",
+   "estilo": "foco",
+   "copias": 4,
+   "reparto": "circulo",
+   "reparto_radio": 7,
+   "y": 8,
+   "inclinacion": -68,
+   "balanceo": 24,
+   "balanceo_velocidad": 1.1,
+   "largo": 9,
+   "ancho": 0.3,
+   "ancho_final": 3.4,
+   "color": "2",
+   "opacidad": "0.12+0.5*volumen",
+   "entrada": 1,
+   "salida": 0.6
+  },
+  {
+   "tipo": "anillo",
+   "nombre": "Aro que sube",
+   "copias": 3,
+   "reparto_radio": 0,
+   "y": "((t*0.4+i/3)%1)*5",
+   "radio": 8.6,
+   "ancho": 0.14,
+   "opacidad": "volumen*sen(((t*0.4+i/3)%1)*180)",
+   "entrada": 0.6,
+   "salida": 0.4
+  },
+  {
+   "tipo": "particulas",
+   "nombre": "Notas",
+   "figura": "nota",
+   "cantidad": 9,
+   "zona": "disco",
+   "zona_radio": 0.7,
+   "y": 1.2,
+   "sale": "arriba",
+   "velocidad": 1.1,
+   "vida": 2.6,
+   "remolino": 0.7,
+   "tamano": 0.38,
+   "color": "1",
+   "color2": "2",
+   "opacidad": "volumen",
+   "entrada": 0.5,
+   "salida": 0.5
+  },
+  {
+   "tipo": "particulas",
+   "nombre": "Motas de luz",
+   "figura": "punto",
+   "cantidad": 50,
+   "zona": "caja",
+   "zona_radio": 8,
+   "zona_alto": 5,
+   "y": 2.5,
+   "sale": "quietas",
+   "remolino": 1.2,
+   "vida": 4,
+   "tamano": 0.12,
+   "opacidad": "0.2+0.8*agudo",
+   "entrada": 1,
+   "salida": 0.6
+  }
+ ]
+}

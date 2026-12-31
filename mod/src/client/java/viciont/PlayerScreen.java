@@ -242,7 +242,14 @@ final class PlayerScreen extends Screen {
         rect(c, 82 + 7 * i, 99 - 3 * j, 5, 2, j >= bars ? 0xff262c33 : j == 3 ? PINK : LILAC);
     }
     int pos = num("time"), duration = num("duration");
-    label(c, time(pos) + " / " + time(duration), 82, 105, GRAY, 117);
+    boolean lights = state.has("lights");
+    label(c, time(pos) + " / " + time(duration), 82, 105, GRAY, lights ? 68 : 117);
+    if (lights) {
+      boolean over = area(150, 103, 50, 11, on("edit"), i -> ParlanteClient.send("lights"));
+      label(c, "Luces", 152, 105, over ? WHITE : on("lights") ? PINK : GRAY, 31);
+      rect(c, 184, 105, 14, 7, 0xff363e46);
+      rect(c, on("lights") ? 192 : 185, 106, 5, 5, on("lights") ? PINK : GRAY);
+    }
     boolean hot =
         area(
             17,

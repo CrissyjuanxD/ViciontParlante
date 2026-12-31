@@ -24,13 +24,16 @@ final class Music implements AutoCloseable {
   record Track(String title, String artist, int seconds, AudioTrack video, String image) {}
 
   private static final int MAX = 100;
-  private static final Pcm16AudioDataFormat PCM = new Pcm16AudioDataFormat(1, 24000, 1200, false);
+  private static final Set<String> YOUTUBE =
+      Set.of("www.youtube.com", "youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be");
+  private static final Pcm16AudioDataFormat PCM = new Pcm16AudioDataFormat(2, 24000, 1200, false);
   private final DefaultAudioPlayerManager manager = new DefaultAudioPlayerManager();
   private final HttpClient http =
       HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(7)).build();
 
   Music() {
-    // El mod espera 50 ms de PCM mono en little endian en cada tick de Paper.
+    // El mod espera 50 ms de PCM mono en little endian en cada tick de Paper. A LavaPlayer se le pide
+    // en estéreo: en mono, al empezar o saltar a un segundo cae en el doble.
     manager.getConfiguration().setOutputFormat(PCM);
     manager.setUseSeekGhosting(false);
     manager.setFrameBufferDuration(2000);
@@ -84,6 +87,30 @@ final class Music implements AutoCloseable {
     return "";
   }
 
+  /** El enlace de una sola canción, sin la lista de la que venga; null si no es de una canción. */
+  static String single(String input) {
+    try {
+      URI uri = URI.create(input.strip());
+      if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null) return null;
+      String host = uri.getHost().toLowerCase(Locale.ROOT);
+      String path = uri.getPath();
+      if (host.equals("open.spotify.com")) {
+        Matcher m = Pattern.compile("/(?:intl-[a-z-]+/)?track/([a-zA-Z0-9]{22})/?").matcher(path);
+        return m.matches() ? "https://open.spotify.com/track/" + m.group(1) : null;
+      }
+      if (!YOUTUBE.contains(host)) return null;
+      return youtube(video(host, path, uri));
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  private static String video(String host, String path, URI uri) {
+    return host.equals("youtu.be")
+        ? path.replaceFirst("^/", "")
+        : path.startsWith("/shorts/") ? path.substring(8) : query(uri, "v");
+  }
+
   List<Track> load(String input) throws Exception {
     URI uri = URI.create(input.strip());
     if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null)
@@ -96,16 +123,11 @@ final class Music implements AutoCloseable {
       if (!m.matches()) throw new IllegalArgumentException();
       return spotify(m.group(1), m.group(2));
     }
-    if (!Set.of("www.youtube.com", "youtube.com", "music.youtube.com", "m.youtube.com", "youtu.be")
-        .contains(host)) throw new IllegalArgumentException();
+    if (!YOUTUBE.contains(host)) throw new IllegalArgumentException();
     String list = query(uri, "list");
     if (list.matches("[a-zA-Z0-9_-]{2,100}"))
       return videos("https://www.youtube.com/playlist?list=" + list);
-    String id =
-        host.equals("youtu.be")
-            ? path.replaceFirst("^/", "")
-            : path.startsWith("/shorts/") ? path.substring(8) : query(uri, "v");
-    return videos(youtube(id));
+    return videos(youtube(video(host, path, uri)));
   }
 
   private byte[] get(String url, int max) throws Exception {
@@ -236,6 +258,18 @@ final class Music implements AutoCloseable {
     return Base64.getEncoder().encodeToString(out.toByteArray());
   }
 
+  private static byte[] mono(byte[] stereo) {
+    byte[] pcm = new byte[stereo.length / 2];
+    for (int i = 0; i + 3 < stereo.length; i += 4) {
+      int left = (stereo[i] & 255) + (stereo[i + 1] << 8);
+      int right = (stereo[i + 2] & 255) + (stereo[i + 3] << 8);
+      int both = (left + right) / 2;
+      pcm[i / 2] = (byte) both;
+      pcm[i / 2 + 1] = (byte) (both >> 8);
+    }
+    return pcm;
+  }
+
   private final class Playback extends AudioEventAdapter {
     final AudioPlayer player = manager.createPlayer();
     volatile PlaybackError failure;
@@ -266,7 +300,7 @@ final class Music implements AutoCloseable {
         return pcm;
       }
       AudioFrame frame = player.provide();
-      return frame == null ? null : frame.getData();
+      return frame == null ? null : mono(frame.getData());
     }
   }
 
@@ -274,7 +308,7 @@ final class Music implements AutoCloseable {
     private volatile Playback active;
     private volatile boolean ready, closed;
 
-    Track start(Track input, int offset) throws Exception {
+    Track start(Track input, double offset) throws Exception {
       var options = candidates(input);
       for (int i = 0; i < options.size(); i++) {
         if (closed || Thread.currentThread().isInterrupted()) throw new InterruptedException();
@@ -283,7 +317,7 @@ final class Music implements AutoCloseable {
         active = attempt;
         try {
           AudioTrack track = song.video.makeClone();
-          if (offset > 0 && track.isSeekable()) track.setPosition(offset * 1000L);
+          if (offset > 0 && track.isSeekable()) track.setPosition(Math.round(offset * 1000));
           if (closed) throw new InterruptedException();
           attempt.player.playTrack(track);
           // Confirma que llegó audio antes de fijar una coincidencia de Spotify.
