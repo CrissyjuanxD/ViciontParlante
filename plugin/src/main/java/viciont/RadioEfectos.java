@@ -3,7 +3,6 @@ package viciont;
 import com.crissyjuanxd.vicionteffects.api.Radio;
 import com.crissyjuanxd.vicionteffects.api.ViciontEffectsAPI;
 import java.util.Collection;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.bukkit.entity.Player;
 
@@ -15,8 +14,15 @@ final class RadioEfectos implements Radio {
     this.parlante = parlante;
   }
 
-  static void conectar(Parlante parlante) {
+  /** Falso si el ViciontEffects del servidor es anterior a la 1.2.0, que lo pedía de otra forma. */
+  static boolean conectar(Parlante parlante) {
+    try {
+      Radio.class.getMethod("prepara", Tema.class, double.class, double.class, Supplier.class);
+    } catch (NoSuchMethodException e) {
+      return false;
+    }
     ViciontEffectsAPI.radio(new RadioEfectos(parlante));
+    return true;
   }
 
   static void quitar() {
@@ -25,33 +31,22 @@ final class RadioEfectos implements Radio {
 
   @Override
   public boolean sirve(String enlace) {
-    return Music.single(enlace) != null;
-  }
-
-  @Override
-  public void mira(String enlace, Consumer<Tema> bien, Consumer<String> mal) {
-    parlante.look(
-        enlace,
-        t -> {
-          String title = t.title(), artist = t.artist();
-          // En YouTube el título casi siempre trae ya el artista
-          boolean has = title.toLowerCase().contains(artist.toLowerCase());
-          bien.accept(new Tema(has ? title : title + " - " + artist, t.seconds()));
-        },
-        mal);
+    return Track.single(enlace, "", 0) != null;
   }
 
   @Override
   public Emision prepara(
-      String enlace,
+      Tema tema,
       double segundo,
       double volumen,
       Supplier<? extends Collection<? extends Player>> quienes) {
-    Show show = parlante.show(enlace, segundo, volumen, quienes);
+    Track track = Track.single(tema.enlace(), tema.titulo(), tema.segundos());
+    Show show = new Show(track, tema.enlace().strip(), segundo, volumen, quienes);
+    parlante.add(show);
     return new Emision() {
       @Override
       public boolean lista() {
-        return show.ready;
+        return show.isReady();
       }
 
       @Override
@@ -60,8 +55,8 @@ final class RadioEfectos implements Radio {
       }
 
       @Override
-      public void empieza() {
-        show.start();
+      public void empieza(double segundo) {
+        show.start(segundo);
       }
 
       @Override
@@ -71,12 +66,13 @@ final class RadioEfectos implements Radio {
 
       @Override
       public double segundo() {
-        return show.second();
+        return show.position(System.currentTimeMillis()) / 1000.0;
       }
 
       @Override
       public void para(boolean deGolpe) {
         show.stop(deGolpe);
+        parlante.remove(show);
       }
     };
   }

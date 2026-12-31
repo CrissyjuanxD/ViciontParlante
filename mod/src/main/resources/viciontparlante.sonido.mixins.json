@@ -1,0 +1,7 @@
+{
+  "required": false,
+  "package": "viciont.sonido",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["ALEngineMixin"],
+  "injectors": {"defaultRequire": 0}
+}

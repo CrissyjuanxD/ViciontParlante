@@ -1,6 +1,7 @@
 package viciont;
 
 import com.google.gson.*;
+import java.text.Normalizer;
 import java.util.*;
 import java.util.function.IntConsumer;
 import net.minecraft.client.gl.RenderPipelines;
@@ -26,11 +27,21 @@ final class PlayerScreen extends Screen {
     }
   }
 
+  /** Tamaño de la carcasa y filas visibles de la cola. */
+  private static final int W = 456, H = 232, ROWS = 9, ROW = 12, LIST_Y = 83;
+
+  private record Song(String title, String artist, int seconds, String key) {}
+
   private final List<Hit> hits = new ArrayList<>();
-  private TextFieldWidget field;
+  private final List<Song> songs = new ArrayList<>();
+  private final List<Integer> shown = new ArrayList<>();
+  private TextFieldWidget field, filter;
   private JsonObject state = new JsonObject();
-  private boolean art, unavailable;
-  private int x, y, mx, my;
+  private boolean art, searching, adding, dragging;
+  private String cover = "", notice;
+  private long noticeUntil;
+  private int x, y, mx, my, scroll, lastIndex = -1;
+  private float scale = 1;
 
   PlayerScreen() {
     super(Text.literal("ViciontParlante"));
@@ -50,42 +61,120 @@ final class PlayerScreen extends Screen {
 
   @Override
   protected void init() {
-    x = (width - 316) / 2;
-    y = (height - 232) / 2;
+    // En ventanas pequeñas se dibuja todo más pequeño en vez de cortarlo.
+    scale = Math.min(1f, Math.min((width - 8) / (float) W, (height - 8) / (float) H));
+    x = Math.round((width / scale - W) / 2);
+    y = Math.round((height / scale - H) / 2);
     String url = field == null ? "" : field.getText();
+    String query = filter == null ? "" : filter.getText();
     field =
         addDrawableChild(
-            new TextFieldWidget(textRenderer, x + 17, y + 30, 226, 12, Text.literal("Enlace")));
+            new TextFieldWidget(textRenderer, x + 17, y + 30, 310, 12, Text.literal("Enlace")));
     field.setDrawsBackground(false);
     field.setMaxLength(800);
-    field.setPlaceholder(Text.literal("Pega un enlace de YouTube o Spotify"));
+    field.setPlaceholder(Text.literal("Pega un enlace de YouTube, Spotify o MP3"));
     field.setText(url);
     field.setEditable(on("edit"));
+    filter =
+        addDrawableChild(
+            new TextFieldWidget(textRenderer, x + 233, y + 69, 190, 10, Text.literal("Buscar")));
+    filter.setDrawsBackground(false);
+    filter.setMaxLength(60);
+    filter.setPlaceholder(Text.literal("Buscar en la cola…"));
+    filter.setText(query);
+    filter.setChangedListener(text -> refilter());
     setInitialFocus(field);
   }
 
-  void update(JsonObject state, boolean unavailable) {
+  void update(JsonObject state) {
     this.state = state;
-    this.unavailable = unavailable;
     field.setEditable(on("edit"));
-    if (state.has("cover")) {
-      clearArt();
-      if (!str("cover").isEmpty()) {
-        try {
-          byte[] png = Base64.getDecoder().decode(str("cover"));
-          var header = java.nio.ByteBuffer.wrap(png);
-          if (png.length < 24
-              || header.getLong() != 0x89504e470d0a1a0aL
-              || header.getInt(16) != 72
-              || header.getInt(20) != 72) return;
-          client
-              .getTextureManager()
-              .registerTexture(
-                  COVER, new NativeImageBackedTexture(() -> "Portada", NativeImage.read(png)));
-          art = true;
-        } catch (Exception ignored) {
-        }
+    if (state.get("queue") instanceof JsonArray queue) {
+      songs.clear();
+      for (JsonElement e : queue) {
+        JsonArray row = e.getAsJsonArray();
+        String title = row.get(0).getAsString(), artist = row.get(1).getAsString();
+        songs.add(new Song(title, artist, row.get(2).getAsInt(), fold(title + " " + artist)));
       }
+      lastIndex = -1;
+      refilter();
+    }
+    if (num("index") != lastIndex) {
+      lastIndex = num("index");
+      if (filter.getText().isBlank()) reveal(lastIndex);
+    }
+    refreshCover();
+  }
+
+  /** Minúsculas y sin tildes, para que «cancion» encuentre «Canción». */
+  private static String fold(String text) {
+    return Normalizer.normalize(text, Normalizer.Form.NFD)
+        .replaceAll("\\p{M}", "")
+        .toLowerCase(Locale.ROOT);
+  }
+
+  private void refilter() {
+    String[] words = fold(filter.getText()).strip().split("\\s+");
+    shown.clear();
+    for (int i = 0; i < songs.size(); i++) {
+      String key = songs.get(i).key();
+      boolean match = true;
+      for (String w : words) if (!key.contains(w)) match = false;
+      if (match) shown.add(i);
+    }
+    scroll = 0;
+    if (filter.getText().isBlank()) reveal(num("index"));
+  }
+
+  private int maxScroll() {
+    return Math.max(0, shown.size() - ROWS);
+  }
+
+  /** Desplaza la lista para que se vea la canción {@code index} si está entre las mostradas. */
+  private void reveal(int index) {
+    int row = shown.indexOf(index);
+    if (row >= 0 && (row < scroll || row >= scroll + ROWS))
+      scroll = Math.clamp(row - ROWS / 2, 0, maxScroll());
+  }
+
+  private SpeakerPlayer speaker() {
+    return ParlanteClient.player(str("sp"));
+  }
+
+  /** La portada se descarga en este PC: Spotify si la hay, si no la miniatura del vídeo. */
+  private void refreshCover() {
+    String video = str("vid");
+    SpeakerPlayer speaker = speaker();
+    if (video.isEmpty() && speaker != null) video = speaker.videoId();
+    String url = num("size") == 0 ? "" : Covers.url(str("img"), video);
+    if (url.equals(cover)) return;
+    cover = url;
+    clearArt();
+    if (url.isEmpty()) return;
+    Covers.load(url)
+        .thenAccept(
+            pixels ->
+                client.execute(
+                    () -> {
+                      if (!url.equals(cover) || client.currentScreen != this) return;
+                      NativeImage image = new NativeImage(Covers.SIZE, Covers.SIZE, false);
+                      for (int py = 0; py < Covers.SIZE; py++)
+                        for (int px = 0; px < Covers.SIZE; px++)
+                          image.setColorArgb(px, py, pixels[py * Covers.SIZE + px]);
+                      clearArt();
+                      client
+                          .getTextureManager()
+                          .registerTexture(COVER, new NativeImageBackedTexture(() -> "Portada", image));
+                      art = true;
+                    }));
+  }
+
+  @Override
+  public void tick() {
+    if (str("vid").isEmpty()) refreshCover();
+    if (noticeUntil != 0 && System.currentTimeMillis() > noticeUntil) {
+      noticeUntil = 0;
+      notice = null;
     }
   }
 
@@ -106,26 +195,84 @@ final class PlayerScreen extends Screen {
     return false;
   }
 
-  private void load() {
-    if (on("edit") && !field.getText().isBlank()) {
-      ParlanteClient.send("load " + field.getText().strip());
-      setFocused(null);
+  /**
+   * El enlace se resuelve en este PC y el servidor solo recibe las canciones. «Cargar» sustituye la
+   * cola; «Añadir» las pone al final, para ir haciendo tu propia lista.
+   */
+  private void load(boolean append) {
+    String link = field.getText().strip();
+    String target = str("sp");
+    if (!on("edit") || link.isEmpty() || searching || target.isEmpty()) return;
+    int room = Resolver.MAX - songs.size();
+    if (append && room <= 0) {
+      say("La cola está llena (" + Resolver.MAX + ")");
+      return;
     }
+    setFocused(null);
+    searching = true;
+    adding = append;
+    noticeUntil = 0;
+    notice = append ? "Añadiendo…" : "Buscando música…";
+    if (!append || songs.isEmpty()) ParlanteClient.send("searching");
+    // Solo se prepara el audio si lo que se carga va a sonar ya.
+    Resolver.get()
+        .resolveLink(link, !append || songs.isEmpty(), on("shuffle"))
+        .whenComplete(
+            (loaded, error) ->
+                client.execute(
+                    () -> {
+                      searching = false;
+                      if (error != null || loaded.tracks().isEmpty()) {
+                        say(error != null ? Resolver.describe(error) : "Sin canciones públicas");
+                        ParlanteClient.send("searchfail");
+                        return;
+                      }
+                      List<Track> tracks = loaded.tracks();
+                      if (!append) {
+                        notice = null;
+                        ParlanteClient.upload(target, tracks, false, loaded.start());
+                        return;
+                      }
+                      int space = Math.max(1, Resolver.MAX - songs.size());
+                      if (tracks.size() > space) tracks = tracks.subList(0, space);
+                      ParlanteClient.upload(target, tracks, true, 0);
+                      if (field.getText().strip().equals(link)) field.setText("");
+                      say(tracks.size() == 1
+                          ? "Añadida: " + tracks.getFirst().title()
+                          : tracks.size() + " canciones añadidas");
+                    }));
+  }
+
+  /** Aviso que se borra solo a los pocos segundos. */
+  private void say(String text) {
+    notice = text;
+    noticeUntil = System.currentTimeMillis() + 4000;
   }
 
   @Override
   public boolean keyPressed(KeyInput key) {
     if (field.isFocused() && (key.key() == 257 || key.key() == 335)) {
-      load();
+      load(false);
       return true;
     }
     return super.keyPressed(key);
   }
 
+  private Click virtual(Click click) {
+    return new Click(click.x() / scale, click.y() / scale, click.buttonInfo());
+  }
+
   @Override
   public boolean mouseClicked(Click click, boolean twice) {
+    click = virtual(click);
     if (click.button() == 0) {
       int a = (int) click.x() - x, b = (int) click.y() - y;
+      if (a >= 433 && a < 442 && b >= LIST_Y && b < LIST_Y + ROWS * ROW && maxScroll() > 0) {
+        setFocused(null);
+        dragging = true;
+        drag(b);
+        return true;
+      }
       for (Hit h : hits)
         if (h.contains(a, b)) {
           setFocused(null);
@@ -134,6 +281,47 @@ final class PlayerScreen extends Screen {
         }
     }
     return super.mouseClicked(click, twice);
+  }
+
+  private void drag(int b) {
+    int thumb = thumb();
+    float f = (b - LIST_Y - thumb / 2f) / Math.max(1, ROWS * ROW - thumb);
+    scroll = Math.clamp(Math.round(f * maxScroll()), 0, maxScroll());
+  }
+
+  private int thumb() {
+    return Math.max(10, ROWS * ROW * ROWS / Math.max(ROWS, shown.size()));
+  }
+
+  @Override
+  public boolean mouseDragged(Click click, double dx, double dy) {
+    click = virtual(click);
+    if (dragging) {
+      drag((int) click.y() - y);
+      return true;
+    }
+    return super.mouseDragged(click, dx / scale, dy / scale);
+  }
+
+  @Override
+  public boolean mouseReleased(Click click) {
+    dragging = false;
+    return super.mouseReleased(virtual(click));
+  }
+
+  @Override
+  public boolean mouseScrolled(double mouseX, double mouseY, double horizontal, double vertical) {
+    int a = (int) (mouseX / scale) - x, b = (int) (mouseY / scale) - y;
+    if (a >= 210 && a < 446 && b >= 48 && b < 222) {
+      scroll = Math.clamp(scroll - (int) Math.signum(vertical) * 3, 0, maxScroll());
+      return true;
+    }
+    return super.mouseScrolled(mouseX / scale, mouseY / scale, horizontal, vertical);
+  }
+
+  @Override
+  public void mouseMoved(double mouseX, double mouseY) {
+    super.mouseMoved(mouseX / scale, mouseY / scale);
   }
 
   private void rect(DrawContext c, int a, int b, int w, int h, int color) {
@@ -220,6 +408,16 @@ final class PlayerScreen extends Screen {
     label(c, value + unit, 166, b, hot ? WHITE : color, 34);
   }
 
+  /** Estados normales en morado pastel; los fallos en rojo pastel. */
+  private static final int GOOD = 0xffd9c4ff, BAD = 0xffffa8a8;
+  private static final Set<String> FINE =
+      Set.of("Reproduciendo", "En pausa", "Listo", "En espera", "Fin de la lista", "Tu música", "Oyente");
+
+  private static boolean good(String status) {
+    return status == null || status.isEmpty() || status.endsWith("…") || FINE.contains(status)
+        || status.startsWith("Añadida: ") || status.endsWith(" canciones añadidas");
+  }
+
   private String time(int seconds) {
     return "%d:%02d".formatted(seconds / 60, seconds % 60);
   }
@@ -229,15 +427,12 @@ final class PlayerScreen extends Screen {
       c.drawTexture(RenderPipelines.GUI_TEXTURED, COVER, x + 16, y + 54, 0f, 0f, 60, 60, 60, 60);
     label(c, num("size") == 0 ? "Tu música" : str("title"), 82, 55, WHITE, 117);
     label(c, str("artist"), 82, 67, GRAY, 117);
-    label(
-        c,
-        unavailable ? "Sin salida de audio" : str("status"),
-        82,
-        78,
-        unavailable ? 0xffff8686 : LILAC,
-        117);
+    SpeakerPlayer speaker = speaker();
+    String local = speaker != null && on("playing") ? speaker.status() : null;
+    String status = notice != null ? notice : local != null ? local : str("status");
+    label(c, status, 82, 78, good(status) ? GOOD : BAD, 117);
     for (int i = 0; i < 16; i++) {
-      int bars = on("playing") ? Math.round(4 * ParlanteClient.band(i)) : 0;
+      int bars = on("playing") && speaker != null ? Math.round(4 * speaker.band(i)) : 0;
       for (int j = 0; j < 4; j++)
         rect(c, 82 + 7 * i, 99 - 3 * j, 5, 2, j >= bars ? 0xff262c33 : j == 3 ? PINK : LILAC);
     }
@@ -265,63 +460,126 @@ final class PlayerScreen extends Screen {
   }
 
   private void queue(DrawContext c) {
-    int page = num("page"), pages = Math.max(1, (num("size") + 4) / 5);
-    label(c, "Cola", 218, 55, PINK, 44);
-    String count = "" + num("size");
-    label(c, count, 298 - textRenderer.getWidth(count), 55, GRAY, 30);
-    rect(c, 217, 65, 82, 1, 0xff353b45);
-    if (num("size") == 0) label(c, "Sin canciones", 218, 77, GRAY, 81);
-    if (state.has("titles")) {
-      JsonArray titles = state.getAsJsonArray("titles");
-      for (int i = 0; i < titles.size(); i++) {
-        int index = page * 5 + i, b = 68 + i * 21;
-        boolean active = index == num("index");
-        boolean hot = area(215, b, 86, 21, on("edit"), k -> ParlanteClient.send("pick " + index));
-        if (hot || active) rect(c, 215, b, 86, 20, hot ? 0xff4c395d : 0xff382944);
-        rect(c, 217, b + 3, 2, 14, active ? LILAC : 0xff394049);
-        String title = titles.get(i).getAsString();
-        String line = textRenderer.trimToWidth(title, 76);
-        if (line.length() < title.length() && line.lastIndexOf(' ') > 4)
-          line = line.substring(0, line.lastIndexOf(' '));
-        String rest = title.substring(line.length()).strip();
-        int color = active ? LILAC : hot ? WHITE : GRAY;
-        label(c, line, 223, b + (rest.isEmpty() ? 6 : 1), color, 76);
-        if (!rest.isEmpty()) label(c, rest, 223, b + 11, color, 76);
+    int size = songs.size();
+    label(c, "Cola", 218, 54, PINK, 40);
+    String count =
+        filter.getText().isBlank()
+            ? size + (size == 1 ? " canción" : " canciones")
+            : shown.size() + " de " + size;
+    label(c, count, 439 - textRenderer.getWidth(count), 54, GRAY, 150);
+
+    // Buscador
+    rect(c, 216, 65, 224, 14, 0xff101318);
+    rect(c, 216, 65, 224, 1, 0xff353b45);
+    rect(c, 221, 68, 5, 1, GRAY);
+    rect(c, 221, 72, 5, 1, GRAY);
+    rect(c, 220, 69, 1, 3, GRAY);
+    rect(c, 226, 69, 1, 3, GRAY);
+    rect(c, 227, 73, 2, 2, GRAY);
+    if (!filter.getText().isEmpty()) {
+      boolean hot = area(427, 66, 12, 12, true, i -> filter.setText(""));
+      int color = hot ? 0xffff8686 : GRAY;
+      for (int i = 0; i < 5; i++) {
+        rect(c, 430 + i, 70 + i, 1, 1, color);
+        rect(c, 430 + i, 74 - i, 1, 1, color);
       }
     }
-    rect(c, 217, 174, 82, 1, 0xff353b45);
-    for (int sign : new int[] {-1, 1}) {
-      int a = 258 + sign * 33;
-      boolean enabled = page + sign >= 0 && page + sign < pages;
-      boolean hot =
-          area(a - 9, 176, 19, 16, enabled, i -> ParlanteClient.send("page " + (page + sign)));
-      arrow(c, a - 2 * sign, 184, sign, !enabled ? 0xff444951 : hot ? LILAC : WHITE);
+
+    // Lista
+    scroll = Math.clamp(scroll, 0, maxScroll());
+    if (size == 0) label(c, "Sin canciones", 222, LIST_Y + 4, GRAY, 200);
+    else if (shown.isEmpty()) label(c, "Sin resultados", 222, LIST_Y + 4, GRAY, 200);
+    for (int r = 0; r < ROWS && scroll + r < shown.size(); r++) {
+      int index = shown.get(scroll + r), b = LIST_Y + r * ROW;
+      Song song = songs.get(index);
+      boolean active = index == num("index");
+      // Con el ratón encima, una × a la derecha quita la canción (va antes que la fila al pulsar).
+      boolean over = on("edit") && !dragging && mx >= 215 && mx < 432 && my >= b && my < b + ROW;
+      boolean remove = over && area(419, b, 13, ROW, true, k -> ParlanteClient.send("remove " + index));
+      boolean hot = area(215, b, 217, ROW, on("edit"), k -> ParlanteClient.send("pick " + index));
+      if (hot || active) rect(c, 215, b, 217, ROW - 1, hot ? 0xff4c395d : 0xff382944);
+      if (active) rect(c, 215, b, 2, ROW - 1, LILAC);
+      String number = String.valueOf(index + 1);
+      label(c, number, 238 - textRenderer.getWidth(number), b + 2, active ? LILAC : 0xff7d7689, 24);
+      String length = song.seconds() > 0 ? time(song.seconds()) : "";
+      int end = (over ? 417 : 430) - textRenderer.getWidth(length);
+      label(c, length, end, b + 2, GRAY, 40);
+      if (over) {
+        int color = remove ? 0xffff8686 : 0xff9a92a8;
+        for (int i = 0; i < 5; i++) {
+          rect(c, 423 + i, b + 3 + i, 1, 1, color);
+          rect(c, 423 + i, b + 7 - i, 1, 1, color);
+        }
+      }
+      int left = 243, room = end - 6 - left;
+      String title = song.title();
+      if (textRenderer.getWidth(title) > room) title = textRenderer.trimToWidth(title, room - 9) + "…";
+      int color = active ? LILAC : hot ? WHITE : 0xffe2dcec;
+      c.drawTextWithShadow(textRenderer, title, x + left, y + b + 2, color);
+      int used = textRenderer.getWidth(title) + 6;
+      if (!song.artist().isEmpty() && room - used > 30)
+        label(c, song.artist(), left + used, b + 2, 0xff8f879c, room - used);
     }
-    String pagesText = (page + 1) + " / " + pages;
-    label(c, pagesText, 258 - textRenderer.getWidth(pagesText) / 2, 180, GRAY, 48);
-    boolean hot = area(215, 195, 86, 20, on("edit"), i -> ParlanteClient.send("shuffle"));
-    rect(c, 216, 196, 84, 17, hot ? 0xff434956 : 0xff2a2f37);
-    label(c, "Aleatorio", 219, 201, WHITE, 55);
-    rect(c, 276, 200, 20, 9, 0xff101318);
-    rect(c, on("shuffle") ? 286 : 277, 201, 9, 7, on("shuffle") ? LILAC : GRAY);
+    if (maxScroll() > 0) {
+      int track = ROWS * ROW, thumb = thumb();
+      int top = LIST_Y + Math.round((track - thumb) * scroll / (float) maxScroll());
+      rect(c, 436, LIST_Y, 3, track, 0xff262c33);
+      rect(c, 436, top, 3, thumb, dragging ? WHITE : LILAC);
+    }
+
+    // Pie: aleatorio y volver a la canción actual
+    rect(c, 216, 194, 224, 1, 0xff353b45);
+    boolean hot = area(215, 197, 86, 20, on("edit"), i -> ParlanteClient.send("shuffle"));
+    rect(c, 216, 198, 84, 17, hot ? 0xff434956 : 0xff2a2f37);
+    label(c, "Aleatorio", 219, 203, WHITE, 55);
+    rect(c, 276, 202, 20, 9, 0xff101318);
+    rect(c, on("shuffle") ? 286 : 277, 203, 9, 7, on("shuffle") ? LILAC : GRAY);
+    boolean current =
+        area(
+            355,
+            197,
+            85,
+            20,
+            size > 0,
+            i -> {
+              filter.setText("");
+              reveal(num("index"));
+            });
+    rect(c, 356, 198, 84, 17, current ? 0xff434956 : 0xff2a2f37);
+    String go = "Ir a la actual";
+    label(c, go, 398 - textRenderer.getWidth(go) / 2, 203, size > 0 ? WHITE : 0xff5b6068, 80);
   }
 
   @Override
   public void render(DrawContext c, int mouseX, int mouseY, float delta) {
+    c.getMatrices().pushMatrix();
+    c.getMatrices().scale(scale, scale);
+    mouseX = Math.round(mouseX / scale);
+    mouseY = Math.round(mouseY / scale);
     mx = mouseX - x;
     my = mouseY - y;
     hits.clear();
-    sprite(c, "carcasa", 0, 0, 316, 232);
-    boolean exit = area(290, 5, 14, 15, true, i -> close());
+    sprite(c, "carcasa", 0, 0, W, H);
+    boolean exit = area(430, 5, 14, 15, true, i -> close());
     for (int i = 0; i < 7; i++) {
       int color = exit ? 0xffff7878 : WHITE;
-      rect(c, 293 + i, 9 + i, 2, 1, color);
-      rect(c, 293 + i, 15 - i, 2, 1, color);
+      rect(c, 433 + i, 9 + i, 2, 1, color);
+      rect(c, 433 + i, 15 - i, 2, 1, color);
     }
-    boolean loadHot = area(251, 23, 52, 21, on("edit"), i -> load());
-    rect(c, 253, 25, 48, 16, loadHot ? 0xff593d73 : 0xff39294f);
-    rect(c, 254, 25, 46, 1, loadHot ? WHITE : LILAC);
-    label(c, on("edit") ? "Cargar" : "Oyente", 259, 30, LILAC, 41);
+    // Separador como el de la carcasa entre el enlace y «Añadir».
+    rect(c, 331, 25, 2, 17, 0xff090b0e);
+    rect(c, 333, 24, 3, 19, 0xff303135);
+    rect(c, 336, 25, 2, 17, 0xff090b0e);
+    boolean addHot = area(336, 23, 52, 21, on("edit"), i -> load(true));
+    rect(c, 338, 25, 48, 16, addHot ? 0xff593d73 : 0xff39294f);
+    rect(c, 339, 25, 46, 1, addHot ? WHITE : on("edit") ? LILAC : 0xff5b5466);
+    String add = searching && adding ? "…" : "Añadir";
+    label(c, add, 362 - textRenderer.getWidth(add) / 2, 30, on("edit") ? PINK : 0xff6f6880, 46);
+    boolean loadHot = area(391, 23, 52, 21, on("edit"), i -> load(false));
+    rect(c, 393, 25, 48, 16, loadHot ? 0xff593d73 : 0xff39294f);
+    rect(c, 394, 25, 46, 1, loadHot ? WHITE : LILAC);
+    String button = searching && !adding ? "…" : on("edit") ? "Cargar" : "Oyente";
+    label(c, button, 417 - textRenderer.getWidth(button) / 2, 30, LILAC, 46);
     display(c);
     key(c, 35, "prev");
     key(c, 63, "seek " + Math.max(0, num("time") - 10));
@@ -333,5 +591,6 @@ final class PlayerScreen extends Screen {
     meter(c, "Radio", 201, "radius", 3, num("max"), PINK, " m");
     queue(c);
     super.render(c, mouseX, mouseY, delta);
+    c.getMatrices().popMatrix();
   }
 }

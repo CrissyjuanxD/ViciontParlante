@@ -6,3 +6,6 @@ target/
 
 # Nunca versionar sesiones
 *cookies*.txt
+
+# Carpeta de pruebas de Minecraft (runClient)
+run/

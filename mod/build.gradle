@@ -6,6 +6,25 @@ plugins {
 version = project.mod_version
 group = project.maven_group
 
+base {
+	archivesName = 'ViciontParlante-Fabric'
+}
+
+repositories {
+	// WaterMedia: solo para compilar. Cada jugador lo instala como mod aparte.
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = 'Modrinth'
+				url = 'https://api.modrinth.com/maven'
+			}
+		}
+		filter {
+			includeGroup 'maven.modrinth'
+		}
+	}
+	mavenCentral()
+}
 
 loom {
 	splitEnvironmentSourceSets()
@@ -24,6 +43,9 @@ dependencies {
 	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
 
 	modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+
+	// El audio lo resuelve y reproduce WaterMedia: este mod no empaqueta librerías ni nativos.
+	compileOnly "maven.modrinth:watermedia:${project.watermedia_version}"
 }
 
 processResources {
@@ -34,6 +56,7 @@ processResources {
 		expand "version": version
 	}
 }
+
 
 tasks.withType(JavaCompile).configureEach {
 	it.options.release = 21

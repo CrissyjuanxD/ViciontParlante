@@ -1,69 +1,104 @@
 package viciont;
 
 import com.google.gson.*;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.function.*;
+import java.util.zip.*;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.TextColor;
 import org.bukkit.*;
 import org.bukkit.entity.*;
 import org.bukkit.event.*;
 import org.bukkit.event.player.*;
+import org.bukkit.event.world.EntitiesLoadEvent;
+import org.bukkit.event.world.EntitiesUnloadEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.java.JavaPlugin;
 
+/**
+ * Coordina los parlantes y las canciones de los efectos de ViciontEffects. Cada cliente con el mod descarga y reproduce el audio por su cuenta
+ * desde su propia conexión: YouTube exige iniciar sesión a casi cualquier IP de hosting, así que
+ * el servidor solo reparte la cola, el segundo exacto, el volumen y el radio.
+ */
 public final class Parlante extends JavaPlugin implements Listener {
   static final String CHANNEL = "viciontparlante:player";
-  // Cada plugin guarda sus muebles con su propio nombre
-  private static final String[] FURNITURE = {"viciont", "quasoplugin"};
-  private final Map<UUID, Speaker> speakers = new HashMap<>();
-  private final Map<UUID, View> views = new HashMap<>();
-  private final Set<UUID> clients = new HashSet<>();
-  private final ExecutorService workers = Executors.newFixedThreadPool(5);
-  private Music music;
-  private int maxRadius, limit;
-  private long tick;
-  private String lastPlaybackError;
-  private String lights = "";
-  private boolean connected;
-  private final List<Show> shows = new ArrayList<>();
-  // Lo último que se buscó: una canción que se repite no se busca otra vez
-  private final Map<String, Music.Track> known =
-      Collections.synchronizedMap(
-          new LinkedHashMap<>(16, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Music.Track> e) {
-              return size() > 50;
-            }
-          });
+  static final int PROTOCOL = 6;
+  static final String MOD = "ViciontParlante-Fabric-2.6.0.jar";
 
-  private void report(PlaybackError error) {
-    lastPlaybackError = error.status + " — " + error.getMessage();
-    getLogger().warning("[Audio] " + lastPlaybackError);
+  /** Cada plugin guarda sus muebles con su propio nombre. */
+  private static final String[] FURNITURE = {"viciont", "quasoplugin"};
+
+  private final Map<UUID, Speaker> speakers = new HashMap<>();
+  /** Las canciones de los efectos que están puestos. */
+  private final Map<UUID, Show> shows = new LinkedHashMap<>();
+  /** Jugadores con un mod que sabe poner la canción de un efecto (2.6.0 o más nuevo). */
+  private final Set<UUID> effects = new HashSet<>();
+  /** El efecto de las luces, o vacío si no hay. */
+  private String lights = "";
+  private boolean defaultLit, connected;
+  private final Map<UUID, View> views = new HashMap<>();
+  private final Map<UUID, Integer> clients = new HashMap<>();
+  private final Map<UUID, Upload> uploads = new HashMap<>();
+  private final Map<UUID, Long> nextUpload = new HashMap<>();
+  private static final int MAX_QUEUE = 500;
+  private int maxRadius, limit, defaultRadius, defaultVolume;
+  private long tick;
+  /** Estado de cada parlante (volumen, radio, canción, segundo) guardado en el propio mueble. */
+  private NamespacedKey stateKey;
+  /** Las colas, comprimidas, en plugins/ViciontParlante/parlantes/<id>.json.gz. */
+  private File queues;
+  /** Un solo hilo escribe en disco, en orden, sin parar el servidor. */
+  private ExecutorService disk;
+
+  private static final class View {
+    final Speaker s;
+    int revision = -1;
+    long last = -1;
+
+    View(Speaker s) {
+      this.s = s;
+    }
   }
 
+  private static final class Upload {
+    final Speaker s;
+    /** Se añaden al final de la cola en vez de sustituirla. */
+    final boolean append;
+    final List<Track> tracks = new ArrayList<>();
+    int parts;
+
+    Upload(Speaker s, boolean append) {
+      this.s = s;
+      this.append = append;
+    }
+  }
+
+  @Override
   public void onEnable() {
     saveDefaultConfig();
-    music = new Music();
-    getLogger().info("LavaPlayer y YouTube Source iniciados. Controles compartidos.");
-    getCommand("parlanteestado")
-        .setExecutor(
-            (sender, command, label, args) -> {
-              sender.sendMessage("§dViciontParlante §7· LavaPlayer 2.2.7 + YouTube Source 1.18.2");
-              sender.sendMessage(
-                  "§7Parlantes activos: §f"
-                      + speakers.values().stream().filter(Speaker::busy).count()
-                      + " / "
-                      + limit
-                      + " §7· Controles para todos a 6 bloques.");
-              if (lastPlaybackError != null)
-                sender.sendMessage("§eÚltimo fallo desde el arranque: " + lastPlaybackError);
-              return true;
-            });
-    maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
-    limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
-    prepareLights();
+    loadSettings();
+    stateKey = new NamespacedKey(this, "estado");
+    queues = new File(getDataFolder(), "parlantes");
+    queues.mkdirs();
+    disk = Executors.newSingleThreadExecutor(r -> {
+      Thread t = new Thread(r, "ViciontParlante-guardado");
+      t.setDaemon(true);
+      return t;
+    });
+    forgetOldQueues();
+    var command = getCommand("viciontparlante");
+    command.setExecutor((sender, cmd, label, args) -> {
+      admin(sender, label, args);
+      return true;
+    });
+    command.setTabCompleter((sender, cmd, label, args) -> {
+      if (args.length != 1) return List.of();
+      return SUBCOMMANDS.stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
+    });
     Bukkit.getPluginManager().registerEvents(this, this);
     Bukkit.getMessenger().registerOutgoingPluginChannel(this, CHANNEL);
     Bukkit.getMessenger()
@@ -71,92 +106,176 @@ public final class Parlante extends JavaPlugin implements Listener {
             this,
             CHANNEL,
             (channel, p, data) -> {
-              if (data.length <= 1024) command(p, new String(data, StandardCharsets.UTF_8));
+              if (data.length > 32767) return;
+              String text = new String(data, StandardCharsets.UTF_8);
+              if (Bukkit.isPrimaryThread()) command(p, text);
+              else Bukkit.getScheduler().runTask(this, () -> command(p, text));
             });
     Bukkit.getScheduler().runTaskTimer(this, this::update, 1, 1);
+    // Tras un reinicio (o /reload), los parlantes que sonaban vuelven a sonar donde se quedaron.
+    for (World w : Bukkit.getWorlds())
+      for (ItemDisplay d : w.getEntitiesByClass(ItemDisplay.class)) restore(d);
+    getLogger().info("Reproducción en el cliente activa (protocolo " + PROTOCOL + ").");
   }
 
-  private void prepareLights() {
+  @Override
+  public void onDisable() {
+    // Aquí Paper ya no deja mandar mensajes a los clientes: solo se guarda cada parlante. Al
+    // cerrar el servidor los jugadores se desconectan y su cliente para el audio por sí solo.
+    long now = System.currentTimeMillis();
+    if (connected && Bukkit.getPluginManager().isPluginEnabled("ViciontEffects")) RadioEfectos.quitar();
+    shows.clear();
+    for (Speaker s : speakers.values()) {
+      shine(s, false);
+      try {
+        save(s, now);
+      } catch (RuntimeException e) {
+        getLogger().warning("No se pudo guardar un parlante: " + e);
+      }
+    }
+    disk.shutdown();
+    try {
+      if (!disk.awaitTermination(10, TimeUnit.SECONDS)) getLogger().warning("No se terminaron de guardar las colas.");
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    speakers.clear();
+    views.clear();
+  }
+
+  private static final List<String> SUBCOMMANDS = List.of("ayuda", "estado", "reload", "detener");
+
+  /** Lee config.yml. Al recargar, los parlantes que ya existen se ajustan al nuevo radio máximo. */
+  private void loadSettings() {
+    maxRadius = Math.clamp(getConfig().getInt("radio-maximo", 48), 3, 96);
+    limit = Math.clamp(getConfig().getInt("max-parlantes", 4), 1, 16);
+    defaultRadius = Math.clamp(getConfig().getInt("radio", 15), 3, maxRadius);
+    defaultVolume = Math.clamp(getConfig().getInt("volumen", 75), 0, 100);
+    for (Speaker s : speakers.values()) {
+      if (s.radius > maxRadius) {
+        s.radius = maxRadius;
+        s.dirty = true;
+      }
+    }
+    loadLights();
+  }
+
+  /** Con ViciontEffects puesto: las luces del parlante y las canciones de los efectos. */
+  private void loadLights() {
+    for (Speaker s : speakers.values()) shine(s, false);
+    lights = "";
+    defaultLit = getConfig().getBoolean("luces-encendidas", false);
     if (!Bukkit.getPluginManager().isPluginEnabled("ViciontEffects")) return;
     String effect = getConfig().getString("luces", "conciertos/disco");
     try {
-      RadioEfectos.conectar(this);
-      connected = true;
+      if (!connected) {
+        connected = RadioEfectos.conectar(this);
+        if (!connected) getLogger().warning("Actualiza ViciontEffects a la 1.2.0 para que sus efectos puedan llevar canciones con enlace.");
+      }
       if (effect.isBlank()) return;
       if (Luces.preparar(this, effect)) lights = effect;
-      else getLogger().warning("El efecto " + effect + " no está en ViciontEffects. Parlantes sin luces.");
+      else getLogger().warning("El efecto " + effect + " no está en ViciontEffects: los parlantes van sin luces.");
     } catch (RuntimeException | LinkageError e) {
       getLogger().warning("No se pudo conectar con ViciontEffects: " + e);
     }
   }
 
-  public void onDisable() {
-    speakers.values().forEach(Speaker::halt);
-    speakers.values().forEach(s -> s.shine(false));
-    if (connected && Bukkit.getPluginManager().isPluginEnabled("ViciontEffects"))
-      RadioEfectos.quitar();
-    shows.forEach(s -> s.stream.close());
-    shows.clear();
-    workers.shutdownNow();
-    if (music != null) music.close();
+  /** Enciende o apaga las luces de un parlante. Si alguien las quitó desde ViciontEffects, se quedan apagadas. */
+  private void shine(Speaker s, boolean on) {
+    if (s.shining == null && (!on || lights.isEmpty())) return;
+    try {
+      if (s.shining != null && !s.shining.encendidas()) {
+        s.shining = null;
+        s.lit = false;
+      } else if (on && s.shining == null) {
+        s.shining = Luces.encender(lights, floor(s));
+        if (s.shining == null) s.lit = false;
+      } else if (!on) {
+        s.shining.apagar();
+        s.shining = null;
+      }
+    } catch (RuntimeException | LinkageError e) {
+      s.shining = null;
+      s.lit = false;
+      getLogger().warning("Fallaron las luces de ViciontEffects: " + e);
+    }
   }
 
-  private Music.Track find(String link) throws Exception {
-    String song = Music.single(link);
-    if (song == null) throw new PlaybackError("ese enlace no sirve", "Enlace no admitido", false);
-    Music.Track track = known.get(song);
-    if (track != null) return track;
-    var tracks = music.load(song);
-    if (tracks.isEmpty())
-      throw new PlaybackError("no se puede ver sin permiso", "Sin canciones públicas", false);
-    known.put(song, tracks.getFirst());
-    return tracks.getFirst();
+  /** El suelo del parlante: el modelo flota a media altura, pero la parte que se pulsa empieza abajo. */
+  private static Location floor(Speaker s) {
+    Location place = s.display.getLocation();
+    String id = s.id.toString();
+    for (Entity part : place.getWorld().getNearbyEntities(place, 3, 3, 3))
+      if (part instanceof Interaction && id.equals(tag(part, "mueble_parte")) && part.getLocation().getY() < place.getY())
+        place = part.getLocation();
+    return place;
   }
 
-  private static String why(Throwable e) {
-    if (e instanceof PlaybackError p) return p.status;
-    if (e instanceof java.net.http.HttpTimeoutException) return "tardó demasiado";
-    return "no se pudo leer el enlace (" + e.getClass().getSimpleName() + ")";
+  void add(Show show) {
+    shows.put(show.id, show);
   }
 
-  void look(String link, Consumer<Music.Track> ok, Consumer<String> fail) {
-    workers.execute(
-        () -> {
-          Runnable answer;
-          try {
-            var track = find(link);
-            answer = () -> ok.accept(track);
-          } catch (Exception | LinkageError e) {
-            String text = why(e);
-            answer = () -> fail.accept(text);
-          }
-          if (isEnabled()) Bukkit.getScheduler().runTask(this, answer);
-        });
+  /** La quita y avisa a quienes la oían. */
+  void remove(Show show) {
+    if (shows.remove(show.id) != null && isEnabled()) sync(show, System.currentTimeMillis());
   }
 
-  Show show(
-      String link,
-      double second,
-      double volume,
-      java.util.function.Supplier<? extends Collection<? extends Player>> audience) {
-    var show = new Show(music.new Stream(), second, volume, audience);
-    shows.add(show);
-    workers.execute(
-        () -> {
-          try {
-            var track = find(link);
-            var playing = show.stream.start(track, second);
-            // De Spotify ya se sabe qué vídeo es: la próxima vez empieza antes
-            known.put(Music.single(link), playing);
-            show.ready = true;
-          } catch (InterruptedException e) {
-            // La quitaron antes de que cargara
-          } catch (Exception | LinkageError e) {
-            show.failure = why(e);
-            if (e instanceof PlaybackError p) report(p);
-          }
-        });
-    return show;
+  /** /viciontparlante <ayuda|estado|reload|detener> */
+  private void admin(org.bukkit.command.CommandSender sender, String label, String[] args) {
+    String sub = args.length == 0 ? "ayuda" : args[0].toLowerCase(Locale.ROOT);
+    switch (sub) {
+      case "estado" -> status(sender);
+      case "reload", "recargar" -> {
+        saveDefaultConfig();
+        reloadConfig();
+        loadSettings();
+        for (Speaker s : speakers.values()) refresh(s);
+        sender.sendMessage("§dViciontParlante §7· config.yml recargado: radio " + defaultRadius
+            + " (máx. " + maxRadius + "), volumen " + defaultVolume + "%, máximo "
+            + limit + " parlantes activos.");
+      }
+      case "detener", "stop" -> {
+        long now = System.currentTimeMillis();
+        int stopped = 0;
+        for (Speaker s : speakers.values()) {
+          if (!s.active) continue;
+          s.halt("En espera");
+          sync(s, now);
+          refresh(s);
+          stopped++;
+        }
+        sender.sendMessage("§dViciontParlante §7· parlantes detenidos: §f" + stopped);
+      }
+      default -> {
+        sender.sendMessage("§dViciontParlante " + getPluginMeta().getVersion() + " §7· comandos:");
+        sender.sendMessage("§f/" + label + " estado §7· jugadores con el mod y parlantes activos");
+        sender.sendMessage("§f/" + label + " reload §7· vuelve a leer config.yml sin reiniciar");
+        sender.sendMessage("§f/" + label + " detener §7· para todos los parlantes que suenan");
+      }
+    }
+  }
+
+  private void status(org.bukkit.command.CommandSender sender) {
+    long now = System.currentTimeMillis();
+    long modded = Bukkit.getOnlinePlayers().stream()
+        .filter(p -> Objects.equals(clients.get(p.getUniqueId()), PROTOCOL))
+        .count();
+    sender.sendMessage("§dViciontParlante " + getPluginMeta().getVersion()
+        + " §7· el audio se reproduce en cada cliente (protocolo " + PROTOCOL + ")");
+    sender.sendMessage("§7Jugadores con el mod: §f" + modded + " / " + Bukkit.getOnlinePlayers().size());
+    sender.sendMessage("§7Parlantes activos: §f" + activeCount() + " / " + limit);
+    for (Speaker s : speakers.values()) {
+      Track t = s.current();
+      if (!s.active || t == null) continue;
+      sender.sendMessage("§8- §f" + t.title() + " §7· " + s.status + " · "
+          + Math.max(0, s.position(now) / 1000) + "/" + s.duration() / 1000 + " s · "
+          + s.listeners.size() + " oyentes · radio " + s.radius);
+    }
+    if (shows.isEmpty()) return;
+    sender.sendMessage("§7Canciones de efectos: §f" + shows.size());
+    for (Show s : shows.values())
+      sender.sendMessage("§8- §f" + s.title() + " §7· " + (s.sounding() ? "Reproduciendo · " + s.position(now) / 1000 + " s" : "Cargando…")
+          + " · " + s.listeners.size() + " oyentes");
   }
 
   static String tag(Entity entity, String key) {
@@ -172,6 +291,14 @@ public final class Parlante extends JavaPlugin implements Listener {
     return s.display.isValid()
         && s.display.getWorld() == p.getWorld()
         && p.getLocation().distanceSquared(s.display.getLocation()) <= 36;
+  }
+
+  private boolean modded(UUID id) {
+    return Objects.equals(clients.get(id), PROTOCOL);
+  }
+
+  private long activeCount() {
+    return speakers.values().stream().filter(s -> s.active).count();
   }
 
   @EventHandler(priority = EventPriority.HIGHEST)
@@ -191,120 +318,302 @@ public final class Parlante extends JavaPlugin implements Listener {
     if (!(Bukkit.getEntity(id) instanceof ItemDisplay d) || !"parlante".equals(tag(d, "mueble")))
       return;
     e.setCancelled(true);
-    if (!clients.contains(p.getUniqueId())) {
-      p.sendMessage("§dInstala ViciontParlante en tu cliente para escuchar música.");
+    if (clients.get(p.getUniqueId()) == null) {
+      // Puede que su mod aún no haya saludado (acaba de entrar): se le pregunta y se reintenta.
+      ask(p);
+      Bukkit.getScheduler().runTaskLater(this, () -> open(p, id, d), 12);
       return;
     }
-    Speaker s = speakers.computeIfAbsent(id, k -> new Speaker(d, hit.getLocation()));
+    open(p, id, d);
+  }
+
+  private void open(Player p, UUID id, ItemDisplay d) {
+    if (!p.isOnline() || !d.isValid()) return;
+    Integer version = clients.get(p.getUniqueId());
+    if (version == null) {
+      p.sendMessage("§dInstala " + MOD + " (Fabric) en tu cliente para usar el parlante.");
+      return;
+    }
+    if (version != PROTOCOL) {
+      p.sendMessage("§dActualiza tu mod a " + MOD + " para usar este parlante.");
+      return;
+    }
+    Speaker s = speaker(d);
     if (!valid(s, p)) return;
     View view = new View(s);
-    view.page = s.index / 5;
     views.put(p.getUniqueId(), view);
     send(p, view, true);
+  }
+
+  /** Pide al mod del jugador que salude. Si no tiene el mod, el mensaje se ignora. */
+  private void ask(Player p) {
+    if (p.isOnline()) p.sendPluginMessage(this, CHANNEL, new byte[] {7});
+  }
+
+  @EventHandler
+  public void join(PlayerJoinEvent e) {
+    Player p = e.getPlayer();
+    // El cliente registra el canal unos instantes después de entrar: se pregunta varias veces.
+    for (long delay : new long[] {20, 60, 160})
+      Bukkit.getScheduler().runTaskLater(this, () -> {
+        if (p.isOnline() && !modded(p.getUniqueId())) ask(p);
+      }, delay);
   }
 
   @EventHandler
   public void quit(PlayerQuitEvent e) {
     UUID id = e.getPlayer().getUniqueId();
+    // Al reconectar muy rápido, la salida de la sesión vieja puede llegar después de la nueva.
+    Player current = Bukkit.getPlayer(id);
+    if (current != null && current != e.getPlayer()) return;
     clients.remove(id);
     views.remove(id);
-  }
-
-  private final class View {
-    final Speaker s;
-    int page;
-    long last = -1;
-    String cover = "";
-
-    View(Speaker s) {
-      this.s = s;
-    }
+    uploads.remove(id);
+    nextUpload.remove(id);
+    effects.remove(id);
+    speakers.values().forEach(s -> s.listeners.remove(id));
+    shows.values().forEach(s -> s.forget(id));
   }
 
   private void command(Player p, String command) {
+    if (!p.isOnline()) return;
     UUID id = p.getUniqueId();
-    if (command.equals("hello")) {
-      clients.add(id);
+    String[] parts = command.split(" ", 2);
+    String name = parts[0];
+    String arg = parts.length == 2 ? parts[1] : "";
+    if (name.equals("hello")) {
+      int version = 1;
+      try {
+        version = arg.isEmpty() ? 1 : Integer.parseInt(arg.strip());
+      } catch (NumberFormatException ignored) {
+      }
+      Integer before = clients.put(id, version);
+      if (version != PROTOCOL) {
+        if (before == null) p.sendMessage("§dTu mod ViciontParlante es de otra versión. Usa " + MOD + ".");
+        return;
+      }
+      p.sendPluginMessage(this, CHANNEL, new byte[] {8});
+      // Si entra donde ya suena un parlante, recibe la canción por donde va sin esperar.
+      for (Speaker s : speakers.values())
+        if (s.active && s.display.isValid() && s.display.getWorld() == p.getWorld()) s.dirty = true;
+      return;
+    }
+    if (!modded(id)) return;
+    if (name.equals("effects")) {
+      effects.add(id);
+      shows.values().forEach(s -> s.dirty = true);
+      return;
+    }
+    if (name.equals("ready")) {
+      ready(p, arg);
+      return;
+    }
+    if (name.equals("fail")) {
+      fail(p, arg);
+      return;
+    }
+    if (name.startsWith("q")) {
+      upload(p, name, arg);
       return;
     }
     View v = views.get(id);
     if (v == null) return;
     Speaker s = v.s;
-    if (command.equals("close") || !valid(s, p)) {
+    if (name.equals("close") || !valid(s, p)) {
       views.remove(id);
       return;
     }
     if (v.last == tick) return;
     v.last = tick;
-    String[] parts = command.split(" ", 2);
-    String arg = parts.length == 2 ? parts[1] : "";
     int n = 0;
-    if (!arg.isEmpty() && !parts[0].equals("load")) {
+    if (!arg.isEmpty()) {
       try {
         n = Integer.parseInt(arg);
       } catch (NumberFormatException ex) {
         return;
       }
     }
-    switch (parts[0]) {
-      case "page" -> v.page = Math.clamp(n, 0, Math.max(0, (s.list.size() - 1) / 5));
-      case "radius" -> s.radius = Math.clamp(n, 3, maxRadius);
-      case "volume" -> s.volume = Math.clamp(n, 0, 100);
-      case "lights" -> s.lit = !lights.isEmpty() && !s.lit;
+    long now = System.currentTimeMillis();
+    switch (name) {
+      case "radius" -> {
+        s.radius = Math.clamp(n, 3, maxRadius);
+        s.dirty = true;
+      }
+      case "volume" -> {
+        s.volume = Math.clamp(n, 0, 100);
+        s.dirty = true;
+      }
       case "shuffle" -> {
         s.shuffle = !s.shuffle;
-        s.remaining.clear();
+        s.bag.clear();
       }
-      case "stop" -> {
-        s.halt();
-        s.list.clear();
-        s.index = 0;
-        s.frame = 0;
-        s.cover = "";
-        s.status = "En espera";
+      case "lights" -> s.lit = !lights.isEmpty() && !s.lit;
+      case "searching" -> s.searchingUntil = tick + 600;
+      case "searchfail" -> s.searchingUntil = 0;
+      case "stop" -> s.clear();
+      case "remove" -> {
+        if (n < 0 || n >= s.list.size()) return;
+        s.remove(n, now);
       }
       case "pause" -> {
-        if (s.stream != null) s.paused = !s.paused;
-        else if (!s.list.isEmpty() && canStart(s, p)) s.play(s.index, 0);
+        if (s.active) s.togglePause(now);
+        else if (!s.list.isEmpty() && canStart(s, p)) s.play(s.index, s.resumeAt, now);
       }
-      case "load", "next", "prev", "pick", "seek" -> {
-        if (!canStart(s, p)) return;
-        if (parts[0].equals("load")) {
-          if (tick < s.nextLoad) return;
-          s.nextLoad = tick + 60;
-          s.load(arg);
-        } else if (!s.list.isEmpty()) {
-          int length = s.list.get(s.index).seconds();
-          switch (parts[0]) {
-            case "next" -> s.next(false);
-            case "prev" ->
-                s.play(s.history.isEmpty() ? Math.max(0, s.index - 1) : s.history.pop(), 0);
-            case "pick" -> {
-              if (n >= 0 && n < s.list.size()) {
-                s.remember();
-                s.play(n, 0);
-              }
-            }
-            case "seek" -> {
-              int target = Math.clamp(n, 0, length > 0 ? length - 1 : 3600);
-              if (s.stream != null && s.stream.seek(target)) {
-                s.frame = target * 20;
-                s.stalls = 0;
-              } else s.play(s.index, target);
-            }
+      case "next", "prev", "pick", "seek" -> {
+        if (s.list.isEmpty() || !canStart(s, p)) return;
+        switch (name) {
+          case "next" -> s.next(false, now);
+          case "prev" -> s.previous(now);
+          case "pick" -> {
+            if (n < 0 || n >= s.list.size()) return;
+            s.remember();
+            s.play(n, 0, now);
           }
+          default -> s.seek(Math.clamp(n, 0, Math.max(0, s.duration() / 1000 - 1)) * 1000L, now);
         }
       }
       default -> {
         return;
       }
     }
-    send(p, v, false);
+    if (s.dirty) sync(s, now);
+    refresh(s);
+  }
+
+  /**
+   * La cola llega en partes: «qbegin <parlante> [add]», varios qadd con hasta 25 canciones y
+   * «qend [canción por la que empezar]». Con add se añaden al final en vez de sustituir la cola.
+   */
+  private void upload(Player p, String name, String arg) {
+    UUID id = p.getUniqueId();
+    switch (name) {
+      case "qbegin" -> {
+        uploads.remove(id);
+        String[] words = arg.strip().split(" ");
+        Speaker s;
+        try {
+          s = speakers.get(UUID.fromString(words[0]));
+        } catch (IllegalArgumentException e) {
+          return;
+        }
+        if (s == null || !valid(s, p)) return;
+        if (tick < nextUpload.getOrDefault(id, 0L)) {
+          p.sendMessage("§cEspera un momento antes de cargar otro enlace.");
+          return;
+        }
+        nextUpload.put(id, tick + 30);
+        uploads.put(id, new Upload(s, words.length > 1 && words[1].equals("add")));
+      }
+      case "qadd" -> {
+        Upload u = uploads.get(id);
+        if (u == null) return;
+        JsonArray array;
+        try {
+          array = JsonParser.parseString(arg).getAsJsonArray();
+        } catch (RuntimeException e) {
+          uploads.remove(id);
+          return;
+        }
+        if (++u.parts > 30) {
+          uploads.remove(id);
+          return;
+        }
+        for (JsonElement element : array) {
+          if (u.tracks.size() >= MAX_QUEUE) break;
+          Track t = Track.parse(element);
+          if (t != null) u.tracks.add(t);
+        }
+      }
+      case "qend" -> {
+        Upload u = uploads.remove(id);
+        if (u == null || u.tracks.isEmpty()) return;
+        Speaker s = u.s;
+        if (speakers.get(s.id) != s || !valid(s, p)) return;
+        boolean starts = !u.append || (!s.active && (s.list.isEmpty() || s.resumeAt == 0));
+        if (starts && !s.active && activeCount() >= limit) {
+          s.searchingUntil = 0;
+          p.sendMessage("§cHay demasiados parlantes activos.");
+          return;
+        }
+        long now = System.currentTimeMillis();
+        if (u.append) {
+          int added = s.append(u.tracks, MAX_QUEUE, now);
+          if (added < u.tracks.size())
+            p.sendMessage("§dLa cola está llena (" + MAX_QUEUE + " canciones): se añadieron " + added + ".");
+        } else {
+          int start = 0;
+          try {
+            start = arg.isBlank() ? 0 : Integer.parseInt(arg.strip());
+          } catch (NumberFormatException ignored) {
+          }
+          s.replace(u.tracks, start, now);
+        }
+        sync(s, now);
+        refresh(s);
+      }
+      default -> {}
+    }
+  }
+
+  /**
+   * «ready <parlante> <sesión> <ms sonando> <duración real ms>»: ese jugador ya oye la canción (en
+   * silencio y en pausa en el punto de partida). Empieza cuando la tienen todos los cercanos.
+   */
+  private void ready(Player p, String arg) {
+    String[] parts = arg.split(" ");
+    if (parts.length != 4) return;
+    try {
+      Show show = shows.get(UUID.fromString(parts[0]));
+      if (show != null) {
+        show.ready(p.getUniqueId(), Long.parseLong(parts[3]));
+        return;
+      }
+      Speaker s = speakers.get(UUID.fromString(parts[0]));
+      if (s == null || !s.listeners.contains(p.getUniqueId())) return;
+      long now = System.currentTimeMillis();
+      s.ready(p.getUniqueId(), Integer.parseInt(parts[1]), now, Long.parseLong(parts[3]));
+      if (s.dirty) {
+        sync(s, now);
+        refresh(s);
+      }
+    } catch (IllegalArgumentException ignored) {
+    }
+  }
+
+  /**
+   * «fail <parlante> <sesión>»: ese jugador no puede reproducir la canción; si nadie puede, se salta.
+   * En la canción de un efecto va detrás el motivo, para quien lo lanzó.
+   */
+  private void fail(Player p, String arg) {
+    String[] parts = arg.split(" ", 3);
+    if (parts.length < 2) return;
+    try {
+      Show show = shows.get(UUID.fromString(parts[0]));
+      if (show != null) {
+        show.failed(p.getUniqueId(), parts.length > 2 ? Track.clean(parts[2], 60) : "no se pudo reproducir");
+        return;
+      }
+      Speaker s = speakers.get(UUID.fromString(parts[0]));
+      if (s == null) return;
+      Track song = s.current();
+      long now = System.currentTimeMillis();
+      if (!s.failed(p.getUniqueId(), Integer.parseInt(parts[1]), now)) return;
+      Component note =
+          Component.text("No se pudo reproducir «" + (song == null ? "?" : song.title()) + "»"
+              + (s.active ? ", pasando a la siguiente" : ""), TextColor.color(0xffa8a8));
+      for (UUID id : s.listeners) {
+        Player l = Bukkit.getPlayer(id);
+        if (l != null) l.sendActionBar(note);
+      }
+      sync(s, now);
+      refresh(s);
+    } catch (IllegalArgumentException ignored) {
+    }
   }
 
   private boolean canStart(Speaker s, Player p) {
     if (tick < s.nextAction) return false;
-    if (!s.busy() && speakers.values().stream().filter(Speaker::busy).count() >= limit) {
+    if (!s.active && activeCount() >= limit) {
       p.sendMessage("§cHay demasiados parlantes activos.");
       return false;
     }
@@ -312,238 +621,9 @@ public final class Parlante extends JavaPlugin implements Listener {
     return true;
   }
 
-  private final class Speaker {
-    final ItemDisplay display;
-    final List<Music.Track> list = new ArrayList<>();
-    final List<Integer> remaining = new ArrayList<>();
-    final Deque<Integer> history = new ArrayDeque<>();
-    int radius = Math.clamp(getConfig().getInt("radio", 15), 3, maxRadius);
-    int volume = Math.clamp(getConfig().getInt("volumen", 75), 0, 100);
-    int index, frame, version, stalls, failures;
-    long nextLoad, nextAction, idle;
-    boolean shuffle, paused, loading;
-    boolean lit = getConfig().getBoolean("luces-encendidas", false);
-    Luces shining;
-    final Location floor;
-    String cover = "", status = "En espera";
-    Music.Stream stream;
-    Future<?> task;
-
-    Speaker(ItemDisplay d, Location floor) {
-      display = d;
-      this.floor = floor;
-    }
-
-    // Las luces duran lo que la música: se apagan en pausa y siguen de una canción a otra.
-    void shine(boolean on) {
-      if (lights.isEmpty()) return;
-      try {
-        if (shining != null && !shining.encendidas()) {
-          shining = null;
-          lit = false;
-        } else if (on && shining == null) {
-          shining = Luces.encender(lights, floor);
-          if (shining == null) lit = false;
-        } else if (!on && shining != null) {
-          shining.apagar();
-          shining = null;
-        }
-      } catch (RuntimeException | LinkageError e) {
-        shining = null;
-        lit = false;
-        getLogger().warning("Fallaron las luces de ViciontEffects: " + e);
-      }
-    }
-
-    boolean busy() {
-      return stream != null || loading;
-    }
-
-    void halt() {
-      version++;
-      if (task != null) task.cancel(true);
-      if (stream != null) stream.close();
-      stream = null;
-      paused = false;
-      loading = false;
-      stalls = 0;
-    }
-
-    <T> void async(Callable<T> fn, Consumer<T> ok, String error) {
-      int token = version;
-      task =
-          workers.submit(
-              () -> {
-                try {
-                  T result = fn.call();
-                  if (isEnabled())
-                    Bukkit.getScheduler()
-                        .runTask(
-                            Parlante.this,
-                            () -> {
-                              if (version == token) ok.accept(result);
-                            });
-                } catch (Exception | LinkageError ex) {
-                  if (!Thread.currentThread().isInterrupted() && isEnabled())
-                    Bukkit.getScheduler()
-                        .runTask(
-                            Parlante.this,
-                            () -> {
-                              if (version != token) return;
-                              PlaybackError issue;
-                              if (ex instanceof PlaybackError detail) issue = detail;
-                              else if (ex instanceof java.net.http.HttpTimeoutException)
-                                issue = new PlaybackError("Tiempo agotado", error, false);
-                              else if (ex instanceof IllegalArgumentException && loading)
-                                issue =
-                                    new PlaybackError(
-                                        "Enlace no válido", "Enlace no admitido", false);
-                              else
-                                issue =
-                                    new PlaybackError(
-                                        error,
-                                        error + " (" + ex.getClass().getSimpleName() + ")",
-                                        false);
-                              if (loading) {
-                                halt();
-                                report(issue);
-                                status = issue.status;
-                              } else playbackFailed(issue);
-                            });
-                }
-              });
-    }
-
-    void load(String link) {
-      halt();
-      failures = 0;
-      status = "Buscando música…";
-      loading = true;
-      list.clear();
-      history.clear();
-      remaining.clear();
-      frame = index = 0;
-      cover = "";
-      async(
-          () -> music.load(link),
-          tracks -> {
-            loading = false;
-            if (tracks.isEmpty()) {
-              status = "Sin canciones públicas";
-              return;
-            }
-            list.addAll(tracks);
-            play(shuffle ? ThreadLocalRandom.current().nextInt(list.size()) : 0, 0);
-          },
-          "Error al leer enlace");
-    }
-
-    void play(int i, int offset) {
-      halt();
-      index = i;
-      frame = offset * 20;
-      cover = "";
-      remaining.remove(Integer.valueOf(i));
-      views.values().stream().filter(v -> v.s == this).forEach(v -> v.page = i / 5);
-      status = "Cargando audio…";
-      var track = list.get(i);
-      var source = music.new Stream();
-      stream = source;
-      async(
-          () -> source.start(track, offset),
-          song -> {
-            list.set(i, song);
-            int token = version;
-            workers.execute(
-                () -> {
-                  try {
-                    String image = music.cover(song);
-                    if (isEnabled())
-                      Bukkit.getScheduler()
-                          .runTask(
-                              Parlante.this,
-                              () -> {
-                                if (version == token) cover = image;
-                              });
-                  } catch (Exception ignored) {
-                  }
-                });
-          },
-          "Audio no disponible");
-    }
-
-    void remember() {
-      if (history.size() >= 100) history.removeLast();
-      history.push(index);
-    }
-
-    void next(boolean auto) {
-      int next = index + 1;
-      if (shuffle && list.size() > 1) {
-        if (remaining.isEmpty()) {
-          for (int i = 0; i < list.size(); i++) if (i != index) remaining.add(i);
-          Collections.shuffle(remaining);
-        }
-        next = remaining.removeLast();
-      } else if (next >= list.size()) {
-        if (auto) {
-          halt();
-          status = "Fin de la lista";
-          return;
-        }
-        next = 0;
-      }
-      remember();
-      play(next, 0);
-    }
-
-    void playbackFailed(PlaybackError error) {
-      report(error);
-      if (error.retryTrack
-          && ++failures < Math.min(3, list.size())
-          && (shuffle || index + 1 < list.size())) next(true);
-      else {
-        halt();
-        status = error.status;
-      }
-    }
-
-    byte[] sample() {
-      if (loading) {
-        if (++stalls > 1200)
-          playbackFailed(
-              new PlaybackError("Tiempo agotado", "El enlace tardó más de 60 s en cargar", false));
-        return null;
-      }
-      if (stream == null || paused) return null;
-      byte[] pcm;
-      try {
-        pcm = stream.poll();
-      } catch (PlaybackError e) {
-        playbackFailed(e);
-        return null;
-      } catch (RuntimeException | LinkageError e) {
-        playbackFailed(PlaybackError.youtube(e));
-        return null;
-      }
-      if (pcm != null) {
-        stalls = 0;
-        failures = 0;
-        frame++;
-        status = "Reproduciendo";
-        return pcm;
-      }
-      if (stream.ended()) {
-        next(true);
-      } else if (++stalls > 1200) {
-        playbackFailed(new PlaybackError("Tiempo agotado", "60 segundos sin recibir audio", false));
-      }
-      return null;
-    }
-  }
-
   private void update() {
     tick++;
+    long now = System.currentTimeMillis();
     for (var it = views.entrySet().iterator(); it.hasNext(); ) {
       var entry = it.next();
       Player p = Bukkit.getPlayer(entry.getKey());
@@ -552,83 +632,286 @@ public final class Parlante extends JavaPlugin implements Listener {
         it.remove();
       } else if (tick % 10 == 0) send(p, entry.getValue(), false);
     }
-    Map<Player, byte[]> audio = new HashMap<>();
     for (var it = speakers.values().iterator(); it.hasNext(); ) {
       Speaker s = it.next();
       if (!s.display.isValid() || s.idle > 12000) {
-        s.halt();
-        s.shine(false);
+        if (s.display.isValid()) save(s, now);
+        shine(s, false);
+        s.halt("En espera");
+        sync(s, now);
         it.remove();
         continue;
       }
-      s.shine(s.lit && s.busy() && !s.paused);
+      if (tick % 100 == 0) save(s, now);
       if (tick % 20 == 0) {
         boolean watched = views.values().stream().anyMatch(v -> v.s == s);
-        s.idle = watched || (s.busy() && !s.paused) ? 0 : s.idle + 20;
+        s.idle = watched || (s.active && !s.paused) ? 0 : s.idle + 20;
       }
-      byte[] pcm = s.sample();
-      if (pcm == null || s.volume == 0) continue;
-      Location pos = s.display.getLocation();
-      for (Player p : pos.getWorld().getNearbyPlayers(pos, s.radius))
-        mix(audio, p, pcm, (1 - p.getLocation().distance(pos) / s.radius) * s.volume / 100, 1);
+      s.update(now);
+      // Las luces duran lo que la música: se apagan en pausa y siguen encendidas al cambiar de canción.
+      shine(s, s.lit && s.active && !s.paused && (!s.loading || s.shining != null));
+      if (s.dirty || tick % 20 == 0) sync(s, now);
     }
-    for (var it = shows.iterator(); it.hasNext(); ) {
+    for (var it = shows.values().iterator(); it.hasNext(); ) {
       Show s = it.next();
-      byte[] pcm = s.over() ? null : s.sample();
-      if (pcm != null) for (Player p : s.listeners()) mix(audio, p, pcm, s.gain(), 5);
-      if (s.over()) {
-        s.stream.close();
-        it.remove();
-      }
+      boolean over = s.over(now);
+      if (over || s.dirty || tick % 20 == 0) sync(s, now);
+      if (over) it.remove();
     }
-    audio.forEach((p, bytes) -> p.sendPluginMessage(this, CHANNEL, bytes));
   }
 
-  // kind: 1, de un parlante; 5, de un efecto, que en el mod usa otro volumen.
-  private void mix(Map<Player, byte[]> audio, Player p, byte[] pcm, double gain, int kind) {
-    if (gain <= 0 || !clients.contains(p.getUniqueId())) return;
-    byte[] out = audio.computeIfAbsent(p, k -> new byte[2401]);
-    out[0] = (byte) Math.max(out[0], kind);
-    for (int i = 0; i + 1 < pcm.length; i += 2) {
-      int value = (pcm[i] & 255) + (pcm[i + 1] << 8);
-      int old = (out[i + 1] & 255) + (out[i + 2] << 8);
-      int mixed = Math.clamp(old + Math.round(value * gain), -32768, 32767);
-      out[i + 1] = (byte) mixed;
-      out[i + 2] = (byte) (mixed >> 8);
+  /** Igual que con un parlante, pero para quienes ven el efecto, estén donde estén. */
+  private void sync(Show s, long now) {
+    s.dirty = false;
+    Set<UUID> near = new HashSet<>();
+    if (!s.over(now)) {
+      byte[] data = null;
+      for (Player p : s.audience.get()) {
+        UUID id = p.getUniqueId();
+        if (!modded(id) || !effects.contains(id)) continue;
+        if (data == null) data = s.message(now);
+        p.sendPluginMessage(this, CHANNEL, data);
+        near.add(id);
+      }
+    }
+    // 6, de golpe; 9, bajando el volumen
+    byte[] stop = ((char) (s.cut ? 6 : 9) + s.id.toString()).getBytes(StandardCharsets.UTF_8);
+    for (UUID id : s.listeners) {
+      Player p = Bukkit.getPlayer(id);
+      if (p != null && !near.contains(id)) p.sendPluginMessage(this, CHANNEL, stop);
+    }
+    s.listeners.clear();
+    s.listeners.addAll(near);
+  }
+
+  /** Envía el estado de reproducción a los clientes cercanos y avisa a los que ya no lo están. */
+  private void sync(Speaker s, long now) {
+    s.dirty = false;
+    Set<UUID> near = new HashSet<>();
+    Track track = s.current();
+    if (s.active && track != null && s.display.isValid()) {
+      Location pos = s.display.getLocation();
+      double reach = s.radius + 16;
+      byte[] data = null;
+      for (Player p : pos.getWorld().getNearbyPlayers(pos, reach)) {
+        if (!modded(p.getUniqueId()) || p.getLocation().distanceSquared(pos) > reach * reach)
+          continue;
+        if (data == null) data = syncMessage(s, track, pos, now);
+        p.sendPluginMessage(this, CHANNEL, data);
+        near.add(p.getUniqueId());
+      }
+    }
+    byte[] stop = ("\6" + s.id).getBytes(StandardCharsets.UTF_8);
+    for (UUID id : s.listeners) {
+      Player p = Bukkit.getPlayer(id);
+      if (p != null && !near.contains(id)) p.sendPluginMessage(this, CHANNEL, stop);
+    }
+    s.listeners.clear();
+    s.listeners.addAll(near);
+  }
+
+  private byte[] syncMessage(Speaker s, Track track, Location pos, long now) {
+    JsonObject o = new JsonObject();
+    o.addProperty("sp", s.id.toString());
+    o.addProperty("x", pos.getX());
+    o.addProperty("y", pos.getY());
+    o.addProperty("z", pos.getZ());
+    o.addProperty("r", s.radius);
+    o.addProperty("v", s.volume);
+    o.addProperty("n", s.serial);
+    o.addProperty("q", s.session);
+    o.addProperty("w", s.loading);
+    o.addProperty("t", s.position(now));
+    o.addProperty("p", s.paused);
+    if (s.length > 0) o.addProperty("len", s.length);
+    track.write(o, "");
+    Track next = null;
+    if (s.shuffle && !s.bag.isEmpty()) next = s.list.get(s.bag.getLast());
+    else if (!s.shuffle && s.index + 1 < s.list.size()) next = s.list.get(s.index + 1);
+    if (next != null) next.write(o, "n");
+    return ("\5" + o).getBytes(StandardCharsets.UTF_8);
+  }
+
+  private void refresh(Speaker s) {
+    for (var entry : views.entrySet()) {
+      if (entry.getValue().s != s) continue;
+      Player p = Bukkit.getPlayer(entry.getKey());
+      if (p != null) send(p, entry.getValue(), false);
     }
   }
 
   private void send(Player p, View v, boolean open) {
     Speaker s = v.s;
+    long now = System.currentTimeMillis();
     JsonObject o = new JsonObject();
-    o.addProperty("status", s.paused ? "En pausa" : s.status);
+    o.addProperty("sp", s.id.toString());
+    o.addProperty("status", tick < s.searchingUntil ? "Buscando música…" : s.status);
     o.addProperty("edit", true);
     o.addProperty("volume", s.volume);
     o.addProperty("radius", s.radius);
     o.addProperty("max", maxRadius);
     o.addProperty("index", s.index);
-    o.addProperty("time", s.frame / 20);
-    o.addProperty("playing", s.busy() && !s.paused);
+    o.addProperty("time", Math.max(0, s.position(now) / 1000));
+    o.addProperty("playing", s.active && !s.paused);
     o.addProperty("shuffle", s.shuffle);
     if (!lights.isEmpty()) o.addProperty("lights", s.lit);
     o.addProperty("size", s.list.size());
-    v.page = Math.min(v.page, Math.max(0, (s.list.size() - 1) / 5));
-    o.addProperty("page", v.page);
-    if (!s.list.isEmpty()) {
-      Music.Track song = s.list.get(s.index);
+    o.addProperty("rev", s.revision);
+    Track song = s.current();
+    if (song != null) {
       o.addProperty("title", song.title());
       o.addProperty("artist", song.artist());
-      o.addProperty("duration", song.seconds());
+      o.addProperty("duration", (s.duration() + 500) / 1000);
+      o.addProperty("vid", song.id());
+      o.addProperty("img", song.image());
     }
-    if (!v.cover.equals(s.cover) || open) {
-      v.cover = s.cover;
-      o.addProperty("cover", s.cover);
+    // La cola entera solo viaja cuando cambia: el cliente la guarda, la recorre y la filtra.
+    if (open || v.revision != s.revision) {
+      v.revision = s.revision;
+      JsonArray queue = new JsonArray();
+      for (Track t : s.list) {
+        JsonArray row = new JsonArray();
+        row.add(t.title());
+        row.add(t.artist());
+        row.add(t.seconds());
+        queue.add(row);
+      }
+      o.add("queue", queue);
     }
-    JsonArray titles = new JsonArray();
-    for (int i = v.page * 5; i < Math.min(v.page * 5 + 5, s.list.size()); i++)
-      titles.add(s.list.get(i).title());
-    o.add("titles", titles);
-    byte[] data = ((open ? "\2" : "\3") + o).getBytes(StandardCharsets.UTF_8);
-    p.sendPluginMessage(this, CHANNEL, data);
+    p.sendPluginMessage(this, CHANNEL, ((open ? "\2" : "\3") + o).getBytes(StandardCharsets.UTF_8));
+  }
+
+  // ---------------------------------------------------------------- guardado entre reinicios
+
+  /** El parlante de ese mueble: el que ya está en marcha o uno nuevo con lo que tenía guardado. */
+  private Speaker speaker(ItemDisplay d) {
+    Speaker s = speakers.get(d.getUniqueId());
+    if (s != null) return s;
+    s = new Speaker(d.getUniqueId(), d, defaultRadius, defaultVolume);
+    s.lit = defaultLit;
+    load(s, System.currentTimeMillis());
+    speakers.put(s.id, s);
+    return s;
+  }
+
+  /** Si el mueble es un parlante que sonaba al guardarse, vuelve a ponerlo en marcha. */
+  private void restore(ItemDisplay d) {
+    if (speakers.containsKey(d.getUniqueId()) || !"parlante".equals(tag(d, "mueble"))) return;
+    String json = d.getPersistentDataContainer().get(stateKey, PersistentDataType.STRING);
+    if (json == null || !json.contains("\"m\":\"play\"")) return;
+    Speaker s = speaker(d);
+    if (s.active) getLogger().info("Parlante recuperado: «" + s.current().title() + "» desde el segundo " + s.from / 1000 + ".");
+  }
+
+  @EventHandler
+  public void loaded(EntitiesLoadEvent e) {
+    for (Entity entity : e.getEntities()) if (entity instanceof ItemDisplay d) restore(d);
+  }
+
+  @EventHandler
+  public void unloading(EntitiesUnloadEvent e) {
+    long now = System.currentTimeMillis();
+    for (Entity entity : e.getEntities()) {
+      Speaker s = speakers.get(entity.getUniqueId());
+      if (s != null) save(s, now);
+    }
+  }
+
+  /** Volumen, radio, aleatorio, canción y segundo van en el mueble; la cola, en un archivo aparte. */
+  private void save(Speaker s, long now) {
+    if (!s.display.isValid()) return;
+    JsonObject o = new JsonObject();
+    o.addProperty("r", s.radius);
+    o.addProperty("v", s.volume);
+    o.addProperty("sh", s.shuffle);
+    o.addProperty("l", s.lit);
+    o.addProperty("i", s.index);
+    o.addProperty("t", s.active ? s.position(now) : s.resumeAt);
+    o.addProperty("m", s.list.isEmpty() ? "stop" : s.active ? (s.paused ? "pause" : "play") : s.resumeAt > 0 ? "pause" : "stop");
+    s.display.getPersistentDataContainer().set(stateKey, PersistentDataType.STRING, o.toString());
+    File file = new File(queues, s.id + ".json.gz");
+    if (s.savedRevision == s.revision) {
+      // Una cola que no cambia también se sigue usando: que la limpieza de las viejas no la borre.
+      if (tick % 72000 == 0 && !s.list.isEmpty()) disk.execute(() -> file.setLastModified(System.currentTimeMillis()));
+      return;
+    }
+    s.savedRevision = s.revision;
+    if (s.list.isEmpty()) {
+      disk.execute(() -> file.delete());
+      return;
+    }
+    JsonArray array = new JsonArray();
+    for (Track t : s.list) array.add(t.save());
+    String text = array.toString();
+    disk.execute(() -> {
+      File temp = new File(queues, s.id + ".tmp");
+      try (Writer w = new OutputStreamWriter(new GZIPOutputStream(new FileOutputStream(temp)), StandardCharsets.UTF_8)) {
+        w.write(text);
+      } catch (IOException e) {
+        getLogger().warning("No se pudo guardar la cola de un parlante: " + e.getMessage());
+        return;
+      }
+      try {
+        Files.move(temp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+      } catch (IOException e) {
+        temp.renameTo(file);
+      }
+    });
+  }
+
+  /** Recupera lo guardado de un parlante; si sonaba, sigue donde estaba cuando llegue alguien. */
+  private void load(Speaker s, long now) {
+    String json = s.display.getPersistentDataContainer().get(stateKey, PersistentDataType.STRING);
+    if (json == null) return;
+    JsonObject o;
+    try {
+      o = JsonParser.parseString(json).getAsJsonObject();
+      s.radius = Math.clamp(o.get("r").getAsInt(), 3, maxRadius);
+      s.volume = Math.clamp(o.get("v").getAsInt(), 0, 100);
+      s.shuffle = o.has("sh") && o.get("sh").getAsBoolean();
+      if (o.has("l")) s.lit = o.get("l").getAsBoolean();
+    } catch (RuntimeException e) {
+      return;
+    }
+    List<Track> tracks = readQueue(s.id);
+    if (tracks.isEmpty()) return;
+    s.list.addAll(tracks);
+    s.revision++;
+    s.savedRevision = s.revision;
+    s.index = Math.clamp(o.has("i") ? o.get("i").getAsInt() : 0, 0, tracks.size() - 1);
+    long at = Math.max(0, o.has("t") ? o.get("t").getAsLong() : 0);
+    if (at > tracks.get(s.index).seconds() * 1000L - 3000) at = 0;
+    String mode = o.has("m") ? o.get("m").getAsString() : "stop";
+    if (mode.equals("play") && activeCount() < limit) s.resume(at, now);
+    else if (!mode.equals("stop")) {
+      s.resumeAt = at;
+      s.status = "En pausa";
+    }
+  }
+
+  private List<Track> readQueue(UUID id) {
+    File file = new File(queues, id + ".json.gz");
+    if (!file.isFile()) return List.of();
+    try (Reader r = new InputStreamReader(new GZIPInputStream(new FileInputStream(file)), StandardCharsets.UTF_8)) {
+      List<Track> tracks = new ArrayList<>();
+      for (JsonElement element : JsonParser.parseReader(r).getAsJsonArray()) {
+        if (tracks.size() >= MAX_QUEUE) break;
+        Track t = Track.parse(element);
+        if (t != null) tracks.add(t);
+      }
+      file.setLastModified(System.currentTimeMillis());
+      return tracks;
+    } catch (IOException | RuntimeException e) {
+      getLogger().warning("No se pudo leer la cola guardada de un parlante: " + e.getMessage());
+      return List.of();
+    }
+  }
+
+  /** Colas de muebles que ya no existen: se borran si nadie las ha usado en 90 días. */
+  private void forgetOldQueues() {
+    long limit = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(90);
+    File[] files = queues.listFiles((dir, name) -> name.endsWith(".json.gz") || name.endsWith(".tmp"));
+    if (files == null) return;
+    for (File f : files) if (f.lastModified() < limit) f.delete();
   }
 }

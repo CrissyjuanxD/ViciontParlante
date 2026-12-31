@@ -4,5 +4,5 @@ volumen: 75
 max-parlantes: 4
 # Con ViciontEffects puesto, el efecto que sale alrededor del parlante con el botón Luces. Vacío, sin botón.
 luces: conciertos/disco
-# Si las luces vienen ya encendidas en cada parlante.
+# Si las luces vienen ya encendidas en cada parlante nuevo.
 luces-encendidas: false
